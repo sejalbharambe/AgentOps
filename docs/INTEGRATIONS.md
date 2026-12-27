@@ -205,3 +205,17 @@ bodies, tokens, or keys.
 
 See also `README.md` (architecture, API list) and `docs/DEPLOYMENT.md`
 (production checklist, Supabase migrations 001–003).
+
+## Plan limits and usage (Phase 4)
+
+Every organization has a plan (Free by default; Pro/Team via Stripe checkout — see `docs/DEPLOYMENT.md`). Limits are enforced on the **backend at ingestion time**, per organization:
+
+- **Metered**: executions, traces, and spans created in the current billing period; reported tokens (prompt+completion — traces that report none contribute 0); ingestion volume (bytes of accepted trace/execution creation payloads); and authenticated API requests per day.
+- **At a limit (default `block` policy)**: creating a *new* trace/execution returns `402` with a JSON body like `{"detail": {"code": "usage_limit_exceeded", "metric": "executions", "plan": "free", "limit": ..., "used": ..., "policy": "block", "message": "..."}}`. Nothing already accepted is discarded:
+  - exact replays (same `client_trace_id`/`client_execution_id`) still deduplicate normally;
+  - spans and completion for already-started traces still succeed;
+  - dashboard reads and other API-key project endpoints keep working — only new telemetry creation pauses until the next period or a plan upgrade.
+- **`warn` policy** (deployment setting): everything is accepted and overage is reported in the dashboard under **Billing & Usage**.
+- SDKs treat 402 like any other ingest response: with default options the agent keeps running and the error is recorded (`lastError` / `on_error`); use the SDK's strict mode if you want ingestion failures to surface as exceptions. Buffered events follow the same retry/buffer rules documented above.
+
+View your live counters any time at **Billing & Usage**, or `GET /api/v1/billing/subscription` with your dashboard token.

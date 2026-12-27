@@ -19,6 +19,9 @@ class Project(Base):
     __tablename__ = "projects"
     id = Column(String, primary_key=True, default=uid)
     user_id = Column(String, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Phase 4: owning organization (personal org auto-created per user;
+    # nullable only for legacy rows during migration backfill).
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
     name = Column(String, nullable=False)
     description = Column(Text, nullable=True, default="")
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
@@ -69,6 +72,9 @@ class Execution(Base):
     started_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
     duration_ms = Column(Integer, nullable=True)
+    # Phase 4: recorded payload size (input+output+error text bytes) used
+    # for the ingestion-volume usage metric. 0/NULL for legacy rows.
+    ingest_bytes = Column(Integer, nullable=True, default=0)
     events = relationship("ExecutionEvent", back_populates="execution", cascade="all, delete-orphan", order_by="ExecutionEvent.timestamp")
     trace = relationship("Trace", back_populates="execution", uselist=False, cascade="all, delete-orphan")
 
@@ -172,6 +178,72 @@ class Alert(Base):
     dedupe_key = Column(String, nullable=False)
     email_status = Column(String, nullable=False, default="not_configured")  # not_configured|sent|failed|skipped
     created_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+
+# ---------- Phase 4: organizations, subscriptions, usage counters ----------
+class Organization(Base):
+    __tablename__ = "organizations"
+    id = Column(String, primary_key=True, default=uid)
+    name = Column(String, nullable=False)
+    is_personal = Column(Boolean, nullable=False, default=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
+
+class OrganizationMember(Base):
+    __tablename__ = "organization_members"
+    __table_args__ = (UniqueConstraint("organization_id", "profile_id", name="uq_org_member"),)
+    id = Column(String, primary_key=True, default=uid)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    profile_id = Column(String, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    role = Column(String, nullable=False, default="member", index=True)  # owner|admin|member
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+
+class OrganizationInvitation(Base):
+    __tablename__ = "organization_invitations"
+    id = Column(String, primary_key=True, default=uid)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    email = Column(String, nullable=False, index=True)
+    role = Column(String, nullable=False, default="member")
+    token_hash = Column(String, unique=True, nullable=False, index=True)
+    status = Column(String, nullable=False, default="pending", index=True)  # pending|accepted|revoked|expired
+    invited_by = Column(String, ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    accepted_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+    id = Column(String, primary_key=True, default=uid)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    plan = Column(String, nullable=False, default="free", index=True)  # free|pro|team (config-driven entitlements)
+    status = Column(String, nullable=False, default="active", index=True)  # active|trialing|past_due|canceled|incomplete
+    stripe_customer_id = Column(String, nullable=True, index=True)
+    stripe_subscription_id = Column(String, nullable=True, unique=True, index=True)
+    current_period_start = Column(DateTime(timezone=True), nullable=True)
+    current_period_end = Column(DateTime(timezone=True), nullable=True)
+    cancel_at_period_end = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
+
+class StripeEvent(Base):
+    """Idempotency ledger for verified Stripe webhooks."""
+    __tablename__ = "stripe_events"
+    id = Column(String, primary_key=True, default=uid)
+    stripe_event_id = Column(String, unique=True, nullable=False, index=True)
+    event_type = Column(String, nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+
+class ApiRequestCounter(Base):
+    """Daily per-project ingestion-request counters (usage metering).
+    Counted at ingestion-auth time; rolled back with the request transaction
+    if the handler fails, so only accepted requests count."""
+    __tablename__ = "api_request_counters"
+    __table_args__ = (UniqueConstraint("project_id", "day", name="uq_api_counter_day"),)
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    day = Column(String, nullable=False, index=True)  # YYYY-MM-DD (UTC)
+    count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
 
 class NotificationPreference(Base):
     __tablename__ = "notification_preferences"

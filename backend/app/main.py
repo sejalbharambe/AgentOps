@@ -14,11 +14,17 @@ from .config import (
     RATE_LIMIT_AUTH, RATE_LIMIT_INGEST, RATE_LIMIT_API, TRUST_PROXY_HEADERS,
     SENTRY_DSN, assert_valid_config, supabase_configured,
     AGENT_ACTIVE_MINUTES, AGENT_IDLE_MINUTES, ALERT_EVALUATION_INTERVAL_SECONDS,
+    PLANS, PLAN_NAMES, USAGE_LIMIT_POLICY, USAGE_GRACE_PERCENT,
+    STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_PRO, STRIPE_PRICE_TEAM,
+    STRIPE_SUCCESS_URL, STRIPE_CANCEL_URL, STRIPE_PORTAL_RETURN_URL,
+    stripe_configured, stripe_price_for, DATA_RETENTION_DAYS,
 )
 from .database import engine, Base, get_db, SessionLocal, ensure_added_columns
 from .models import (
     Profile, Project, Agent, ApiKey, Execution, ExecutionEvent,
     Trace, Span, AlertRule, Alert, NotificationPreference,
+    Organization, OrganizationMember, OrganizationInvitation, Subscription,
+    StripeEvent, ApiRequestCounter,
 )
 from .security import (
     hash_password, verify_password, create_user_token, verify_user_token,
@@ -62,6 +68,80 @@ def _backfill_traces():
         db.close()
 
 _backfill_traces()
+
+# ---------- Phase 4: organizations (helpers; backfill runs at startup) ----------
+def _ensure_subscription(db: Session, org: Organization) -> Subscription:
+    sub = db.query(Subscription).filter(Subscription.organization_id == org.id).first()
+    if not sub:
+        sub = Subscription(organization_id=org.id, plan="free", status="active")
+        db.add(sub); db.flush()
+    return sub
+
+def _personal_org(db: Session, user: Profile) -> Organization:
+    """The user's personal organization, created on demand (idempotent).
+    Every user always has exactly one; projects default into it."""
+    m = (db.query(OrganizationMember)
+         .join(Organization, Organization.id == OrganizationMember.organization_id)
+         .filter(OrganizationMember.profile_id == user.id, Organization.is_personal.is_(True))
+         .first())
+    if m:
+        org = db.query(Organization).filter(Organization.id == m.organization_id).first()
+        _ensure_subscription(db, org)
+        return org
+    org = Organization(name=f"{user.display_name or user.email}'s organization", is_personal=True)
+    db.add(org); db.flush()
+    db.add(OrganizationMember(organization_id=org.id, profile_id=user.id, role="owner"))
+    _ensure_subscription(db, org)
+    db.flush()
+    return org
+
+def _backfill_personal_orgs():
+    """Migration for existing users/projects (SQLite dev DBs): personal org
+    per profile, owner membership, projects reassigned, Free subscription."""
+    db = SessionLocal()
+    try:
+        for u in db.query(Profile).all():
+            org = _personal_org(db, u)
+            db.query(Project).filter(Project.user_id == u.id, Project.organization_id.is_(None))\
+                .update({Project.organization_id: org.id}, synchronize_session=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+    finally:
+        db.close()
+
+_backfill_personal_orgs()
+
+def org_role(db: Session, user: Profile, org_id: str):
+    m = db.query(OrganizationMember).filter(
+        OrganizationMember.organization_id == org_id, OrganizationMember.profile_id == user.id).first()
+    return m.role if m else None
+
+def require_org(db: Session, user: Profile, org_id: str, min_role: str = "member"):
+    """404 (not 403) for non-members — never reveal other orgs' existence."""
+    org = db.query(Organization).filter(Organization.id == org_id).first()
+    role = org_role(db, user, org_id) if org else None
+    if not org or not role:
+        raise HTTPException(404, "Organization not found.")
+    rank = {"member": 1, "admin": 2, "owner": 3}
+    if rank.get(role, 0) < rank.get(min_role, 1):
+        raise HTTPException(403, f"This action requires the {min_role} role in this organization.")
+    return org, role
+
+def user_org_ids(db: Session, user: Profile):
+    return [m.organization_id for m in db.query(OrganizationMember).filter(OrganizationMember.profile_id == user.id).all()]
+
+def org_project_ids(db: Session, org_id: str):
+    return [p.id for p in db.query(Project).filter(Project.organization_id == org_id).all()]
+
+def project_org(db: Session, project: Project):
+    """Owning organization of a project (falls back to creator's personal org)."""
+    if project.organization_id:
+        org = db.query(Organization).filter(Organization.id == project.organization_id).first()
+        if org:
+            return org
+    owner = db.query(Profile).filter(Profile.id == project.user_id).first()
+    return _personal_org(db, owner) if owner else None
 app = FastAPI(title="AgentOps API", version="1.0.0", description="AI agent observability — ingestion, executions, analytics.")
 log.info("startup environment=%s db_dialect=%s supabase=%s local_auth=%s rate_limiter=%s",
          ENVIRONMENT, engine.dialect.name, supabase_configured(), ALLOW_LOCAL_AUTH,
@@ -223,12 +303,131 @@ def agent_out(db, a: Agent):
             "latest_execution": exec_out(latest) if latest else None}
 
 def require_project(db: Session, user: Profile, project_id: str) -> Project:
-    p = db.query(Project).filter(Project.id == project_id, Project.user_id == user.id).first()
+    p = db.query(Project).filter(Project.id == project_id).first()
     if not p: raise HTTPException(404, "Project not found.")
-    return p
+    if p.user_id == user.id:
+        return p
+    # Phase 4: organization members can access org-scoped projects.
+    if p.organization_id and org_role(db, user, p.organization_id):
+        return p
+    raise HTTPException(404, "Project not found.")
+
+# ---------- Phase 4: usage metering + plan limits ----------
+def _aware(dt):
+    return dt if dt and dt.tzinfo else (dt.replace(tzinfo=timezone.utc) if dt else None)
+
+def billing_period(db: Session, org: Organization):
+    """Current usage period: the subscription's paid period when set by
+    Stripe webhooks, else the current UTC calendar month."""
+    sub = _ensure_subscription(db, org)
+    start, end = _aware(sub.current_period_start), _aware(sub.current_period_end)
+    if start and end and start < end:
+        return start, end, sub
+    now = datetime.now(timezone.utc)
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = (start + timedelta(days=32)).replace(day=1)
+    return start, end, sub
+
+def org_project_ids_all(db: Session, org: Organization):
+    """Org projects plus legacy unassigned projects of org members
+    (pre-Phase-4 rows before backfill)."""
+    ids = org_project_ids(db, org.id)
+    member_ids = [m.profile_id for m in db.query(OrganizationMember).filter(OrganizationMember.organization_id == org.id).all()]
+    if member_ids:
+        ids += [p.id for p in db.query(Project).filter(
+            Project.organization_id.is_(None), Project.user_id.in_(member_ids)).all()]
+    return list(dict.fromkeys(ids))
+
+def org_usage(db: Session, org: Organization):
+    """Usage from actual stored telemetry in the current billing period.
+    ingest_bytes = accepted create-payload bytes recorded on executions;
+    api_requests = authenticated ingestion requests counted per project/day."""
+    start, end, sub = billing_period(db, org)
+    pids = org_project_ids_all(db, org)
+    def in_period(col):
+        return col >= start, col < end
+    executions_q = db.query(Execution).filter(Execution.project_id.in_(pids), *in_period(Execution.started_at)) if pids else None
+    if not pids:
+        return {"executions": 0, "traces": 0, "spans": 0, "tokens": 0, "tokens_reported": False,
+                "ingest_bytes": 0, "api_requests": 0, "period_start": start, "period_end": end, "subscription": sub}
+    executions = executions_q.count()
+    traces = db.query(Trace).filter(Trace.project_id.in_(pids), *in_period(Trace.started_at)).count()
+    spans = db.query(Span).filter(Span.project_id.in_(pids), *in_period(Span.started_at)).count()
+    token_rows = db.query(Execution.prompt_tokens, Execution.completion_tokens).filter(
+        Execution.project_id.in_(pids), *in_period(Execution.started_at)).all()
+    tokens = sum((p or 0) + (c or 0) for p, c in token_rows)
+    tokens_reported = any(p is not None or c is not None for p, c in token_rows)
+    ingest_bytes = db.query(Execution.ingest_bytes).filter(
+        Execution.project_id.in_(pids), *in_period(Execution.started_at)).all()
+    ingest_bytes_total = sum((r[0] or 0) for r in ingest_bytes)
+    day0, day1 = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+    api_requests = sum(r[0] or 0 for r in db.query(ApiRequestCounter.count).filter(
+        ApiRequestCounter.project_id.in_(pids),
+        ApiRequestCounter.day >= day0, ApiRequestCounter.day < day1).all())
+    return {"executions": executions, "traces": traces, "spans": spans, "tokens": tokens,
+            "tokens_reported": tokens_reported, "ingest_bytes": ingest_bytes_total,
+            "api_requests": api_requests, "period_start": start, "period_end": end, "subscription": sub}
+
+def plan_limits(plan: str):
+    base = PLANS.get(plan) or PLANS["free"]
+    if USAGE_GRACE_PERCENT:
+        return {k: int(v * (1 + USAGE_GRACE_PERCENT / 100)) for k, v in base.items()}
+    return dict(base)
+
+def _count_api_request(db: Session, project_id: str):
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    row = db.query(ApiRequestCounter).filter(
+        ApiRequestCounter.project_id == project_id, ApiRequestCounter.day == today).first()
+    if row:
+        row.count = (row.count or 0) + 1
+        row.updated_at = datetime.now(timezone.utc)
+    else:
+        db.add(ApiRequestCounter(project_id=project_id, day=today, count=1))
+    db.flush()
+
+def enforce_creation_limits(db: Session, project: Project, new_bytes: int = 0, new_tokens: int = 0, new_executions: int = 1):
+    """Block new trace/execution creation past plan limits (policy=block).
+    Never called for spans/completions/replays: in-flight telemetry and
+    exact retries are always accepted so nothing half-recorded is discarded
+    and retries never double-count. With policy=warn, returns usage info
+    instead of raising."""
+    org = project_org(db, project)
+    if not org:
+        return None
+    usage = org_usage(db, org)
+    sub = usage["subscription"]
+    limits = plan_limits(sub.plan)
+    checks = [
+        ("executions", usage["executions"] + new_executions, new_executions),
+        ("traces", usage["traces"] + new_executions, new_executions),
+        ("api_requests", usage["api_requests"] + 1, 1),
+        ("ingest_bytes", usage["ingest_bytes"] + max(0, new_bytes), max(0, new_bytes)),
+        ("tokens", usage["tokens"] + max(0, new_tokens), max(0, new_tokens)),
+    ]
+    for metric, projected, added in checks:
+        limit = limits.get(metric)
+        if limit is not None and projected > limit:
+            if USAGE_LIMIT_POLICY == "block":
+                raise HTTPException(402, {
+                    "code": "usage_limit_exceeded", "metric": metric, "plan": sub.plan,
+                    "limit": limit, "used": projected - added,
+                    "projected": projected, "policy": USAGE_LIMIT_POLICY,
+                    "message": f"{metric} usage for the {sub.plan} plan is at its limit ({limit}). "
+                               "New traces/executions are paused until the next period or a plan upgrade; "
+                               "already-started traces can still complete.",
+                })
+    return {"org": org, "subscription": sub, "usage": usage, "limits": limits}
 
 def user_project_ids(db: Session, user: Profile):
-    return [p.id for p in db.query(Project).filter(Project.user_id == user.id).all()]
+    """Projects the user can access: ones they created, plus every project
+    in an organization they belong to (Phase 4 team support)."""
+    org_ids = user_org_ids(db, user)
+    q = db.query(Project).filter(Project.user_id == user.id)
+    rows = q.all()
+    ids = [p.id for p in rows]
+    if org_ids:
+        ids += [p.id for p in db.query(Project).filter(Project.organization_id.in_(org_ids)).all()]
+    return list(dict.fromkeys(ids))
 
 def get_current_user(request: Request, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)) -> Profile:
     if not authorization or not authorization.lower().startswith("bearer "):
@@ -261,6 +460,9 @@ def get_ingest_auth(request: Request, db: Session):
     key.last_used_at = datetime.now(timezone.utc); db.commit()
     project = db.query(Project).filter(Project.id == key.project_id).first()
     if not project: raise HTTPException(401, "Invalid API key.")
+    # Phase 4 usage metering: count authenticated ingestion requests
+    # (definition documented in docs/INTEGRATIONS.md + org_usage).
+    _count_api_request(db, project.id); db.commit()
     return key, project
 
 def resolve_agent(db, project: Project, agent_id=None, agent_name=None, framework=None):
@@ -287,6 +489,7 @@ class LoginIn(BaseModel):
 class ProjectIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     description: Optional[str] = ""
+    organization_id: Optional[str] = None
 class AgentIn(BaseModel):
     project_id: str
     name: str = Field(..., min_length=1, max_length=160)
@@ -346,7 +549,7 @@ def health(db: Session = Depends(get_db)):
         db.execute(sa_text("SELECT 1")); db_status = "ok"
     except Exception:
         db_status = "error"
-    return {"status": "ok" if db_status == "ok" else "degraded", "service": "agentops-api",
+    return {"status": "ok" if db_status == "ok" else "degraded", "service": "agentops-api", "version": "0.4.0",
             "database": db_status, "environment": ENVIRONMENT,
             "auth": {"supabase_configured": supabase_configured(), "local_auth_enabled": ALLOW_LOCAL_AUTH},
             "rate_limiter": "redis" if type(_ratelimit.limiter).__name__ == "RedisLimiter" else "memory"}
@@ -365,7 +568,9 @@ def signup(body: SignupIn, db: Session = Depends(get_db)):
     if "@" not in email: raise HTTPException(422, "Enter a valid email address.")
     if db.query(Profile).filter(Profile.email == email).first(): raise HTTPException(409, "An account with this email already exists.")
     u = Profile(email=email, display_name=body.display_name, password_hash=hash_password(body.password))
-    db.add(u); db.commit(); db.refresh(u)
+    db.add(u); db.flush()
+    _personal_org(db, u)  # Phase 4: every user starts with a personal org + Free plan
+    db.commit(); db.refresh(u)
     return {"access_token": create_user_token(u.id, u.email), "token_type": "bearer",
             "user": {"id": u.id, "email": u.email, "display_name": u.display_name, "created_at": iso(u.created_at)}}
 
@@ -403,15 +608,21 @@ def change_password(body: PasswordIn, user: Profile = Depends(get_current_user),
 # ---------- projects ----------
 @app.post("/api/v1/projects", status_code=201)
 def create_project(body: ProjectIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
-    p = Project(user_id=user.id, name=body.name.strip(), description=body.description or "")
+    if body.organization_id:
+        org, _ = require_org(db, user, body.organization_id)
+        org_id = org.id
+    else:
+        org_id = _personal_org(db, user).id
+    p = Project(user_id=user.id, organization_id=org_id, name=body.name.strip(), description=body.description or "")
     db.add(p); db.commit(); db.refresh(p)
-    return {"id": p.id, "user_id": p.user_id, "name": p.name, "description": p.description, "created_at": iso(p.created_at)}
+    return {"id": p.id, "user_id": p.user_id, "organization_id": p.organization_id, "name": p.name, "description": p.description, "created_at": iso(p.created_at)}
 
 @app.get("/api/v1/projects")
 def list_projects(user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    ids = user_project_ids(db, user)
     out = []
-    for p in db.query(Project).filter(Project.user_id == user.id).order_by(Project.created_at).all():
-        out.append({"id": p.id, "user_id": p.user_id, "name": p.name, "description": p.description,
+    for p in db.query(Project).filter(Project.id.in_(ids)).order_by(Project.created_at).all():
+        out.append({"id": p.id, "user_id": p.user_id, "organization_id": p.organization_id, "name": p.name, "description": p.description,
                     "created_at": iso(p.created_at),
                     "agent_count": db.query(Agent).filter(Agent.project_id == p.id).count(),
                     "execution_count": db.query(Execution).filter(Execution.project_id == p.id).count()})
@@ -426,6 +637,152 @@ def patch_project(project_id: str, body: ProjectIn, user: Profile = Depends(get_
 @app.delete("/api/v1/projects/{project_id}")
 def delete_project(project_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
     p = require_project(db, user, project_id); db.delete(p); db.commit(); return {"ok": True}
+
+# ---------- Phase 4: organizations ----------
+class OrgIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+
+class InviteIn(BaseModel):
+    email: str = Field(..., min_length=3, max_length=320)
+    role: str = Field("member", pattern=r"^(member|admin)$")
+
+class AcceptInviteIn(BaseModel):
+    token: str = Field(..., min_length=10, max_length=300)
+
+class MemberRoleIn(BaseModel):
+    role: str = Field(..., pattern=r"^(admin|member)$")
+
+def _org_out(db, org: Organization, role: str):
+    return {"id": org.id, "name": org.name, "is_personal": bool(org.is_personal), "role": role,
+            "created_at": iso(org.created_at),
+            "member_count": db.query(OrganizationMember).filter(OrganizationMember.organization_id == org.id).count(),
+            "project_count": db.query(Project).filter(Project.organization_id == org.id).count()}
+
+@app.get("/api/v1/organizations")
+def list_organizations(user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    _personal_org(db, user); db.commit()
+    out = []
+    for m in db.query(OrganizationMember).filter(OrganizationMember.profile_id == user.id).all():
+        org = db.query(Organization).filter(Organization.id == m.organization_id).first()
+        if org: out.append(_org_out(db, org, m.role))
+    return out
+
+@app.post("/api/v1/organizations", status_code=201)
+def create_organization(body: OrgIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    org = Organization(name=body.name.strip(), is_personal=False)
+    db.add(org); db.flush()
+    db.add(OrganizationMember(organization_id=org.id, profile_id=user.id, role="owner"))
+    _ensure_subscription(db, org)
+    db.commit(); db.refresh(org)
+    return _org_out(db, org, "owner")
+
+@app.post("/api/v1/organizations/accept-invitation")
+def accept_invitation(body: AcceptInviteIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    token_hash = hashlib.sha256(body.token.strip().encode()).hexdigest()
+    inv = db.query(OrganizationInvitation).filter(OrganizationInvitation.token_hash == token_hash).first()
+    if not inv or inv.status != "pending":
+        raise HTTPException(404, "Invitation not found or already used.")
+    if inv.expires_at and (inv.expires_at if inv.expires_at.tzinfo else inv.expires_at.replace(tzinfo=timezone.utc)) < datetime.now(timezone.utc):
+        inv.status = "expired"; db.commit()
+        raise HTTPException(410, "This invitation has expired. Ask the organization owner to invite you again.")
+    existing = org_role(db, user, inv.organization_id)
+    if existing:
+        return {"ok": True, "organization_id": inv.organization_id, "role": existing, "already_member": True}
+    db.add(OrganizationMember(organization_id=inv.organization_id, profile_id=user.id, role=inv.role))
+    inv.status = "accepted"; inv.accepted_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"ok": True, "organization_id": inv.organization_id, "role": inv.role}
+
+@app.get("/api/v1/organizations/{org_id}")
+def get_organization(org_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    org, role = require_org(db, user, org_id)
+    return _org_out(db, org, role)
+
+@app.patch("/api/v1/organizations/{org_id}")
+def patch_organization(org_id: str, body: OrgIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    org, _ = require_org(db, user, org_id, "admin")
+    org.name = body.name.strip(); org.updated_at = datetime.now(timezone.utc)
+    db.commit(); db.refresh(org)
+    return _org_out(db, org, org_role(db, user, org.id))
+
+@app.delete("/api/v1/organizations/{org_id}")
+def delete_organization(org_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    org, role = require_org(db, user, org_id, "owner")
+    if org.is_personal:
+        raise HTTPException(400, "Your personal organization cannot be deleted.")
+    # FK-safe teardown: detach projects (creators keep access to their own
+    # projects), drop the subscription row; members/invitations cascade.
+    db.query(Project).filter(Project.organization_id == org.id).update({"organization_id": None}, synchronize_session=False)
+    db.query(Subscription).filter(Subscription.organization_id == org.id).delete(synchronize_session=False)
+    db.flush()
+    db.delete(org); db.commit()
+    return {"ok": True}
+
+@app.get("/api/v1/organizations/{org_id}/members")
+def list_members(org_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_org(db, user, org_id)
+    out = []
+    for m in db.query(OrganizationMember).filter(OrganizationMember.organization_id == org_id).order_by(OrganizationMember.created_at).all():
+        p = db.query(Profile).filter(Profile.id == m.profile_id).first()
+        out.append({"id": m.id, "profile_id": m.profile_id, "email": p.email if p else None,
+                    "display_name": p.display_name if p else None, "role": m.role, "created_at": iso(m.created_at)})
+    return out
+
+@app.patch("/api/v1/organizations/{org_id}/members/{member_id}")
+def patch_member_role(org_id: str, member_id: str, body: MemberRoleIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_org(db, user, org_id, "owner")
+    m = db.query(OrganizationMember).filter(OrganizationMember.id == member_id, OrganizationMember.organization_id == org_id).first()
+    if not m: raise HTTPException(404, "Member not found.")
+    if m.role == "owner": raise HTTPException(400, "Ownership cannot be transferred through role change.")
+    m.role = body.role
+    db.commit(); db.refresh(m)
+    return {"id": m.id, "profile_id": m.profile_id, "role": m.role}
+
+@app.delete("/api/v1/organizations/{org_id}/members/{member_id}")
+def remove_member(org_id: str, member_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    _, actor_role = require_org(db, user, org_id, "admin")
+    m = db.query(OrganizationMember).filter(OrganizationMember.id == member_id, OrganizationMember.organization_id == org_id).first()
+    if not m: raise HTTPException(404, "Member not found.")
+    if m.role == "owner": raise HTTPException(400, "The organization owner cannot be removed.")
+    if actor_role != "owner" and m.profile_id != user.id and m.role == "admin":
+        raise HTTPException(403, "Admins can only remove members, not other admins.")
+    db.delete(m); db.commit()
+    return {"ok": True}
+
+def _invite_out(inv: OrganizationInvitation, token: Optional[str] = None):
+    o = {"id": inv.id, "organization_id": inv.organization_id, "email": inv.email, "role": inv.role,
+         "status": inv.status, "expires_at": iso(inv.expires_at), "created_at": iso(inv.created_at)}
+    if token: o["invitation_token"] = token
+    return o
+
+@app.get("/api/v1/organizations/{org_id}/invitations")
+def list_invitations(org_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_org(db, user, org_id, "admin")
+    return [_invite_out(i) for i in db.query(OrganizationInvitation).filter(OrganizationInvitation.organization_id == org_id).order_by(desc(OrganizationInvitation.created_at)).all()]
+
+@app.post("/api/v1/organizations/{org_id}/invitations", status_code=201)
+def create_invitation(org_id: str, body: InviteIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_org(db, user, org_id, "admin")
+    email = body.email.strip().lower()
+    if "@" not in email: raise HTTPException(422, "Enter a valid email address.")
+    import secrets as _secrets
+    token = _secrets.token_urlsafe(32)
+    inv = OrganizationInvitation(organization_id=org_id, email=email, role=body.role,
+                                 token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                                 status="pending", invited_by=user.id,
+                                 expires_at=datetime.now(timezone.utc) + timedelta(days=7))
+    db.add(inv); db.commit(); db.refresh(inv)
+    # Token is shown once (it would normally be emailed; SMTP delivery of
+    # invitations is not configured by default — see docs/INTEGRATIONS.md).
+    return _invite_out(inv, token)
+
+@app.delete("/api/v1/organizations/{org_id}/invitations/{invitation_id}")
+def revoke_invitation(org_id: str, invitation_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_org(db, user, org_id, "admin")
+    inv = db.query(OrganizationInvitation).filter(OrganizationInvitation.id == invitation_id, OrganizationInvitation.organization_id == org_id).first()
+    if not inv: raise HTTPException(404, "Invitation not found.")
+    inv.status = "revoked"; db.commit()
+    return {"ok": True}
 
 # ---------- api keys ----------
 @app.post("/api/v1/projects/{project_id}/api-keys", status_code=201)
@@ -649,13 +1006,16 @@ def ingest_execution(body: IngestExecutionIn, request: Request, response: Respon
             tr = db.query(Trace).filter(Trace.execution_id == existing.id).first()
             return {"execution": exec_out(existing), "execution_id": existing.id,
                     "agent_id": existing.agent_id, "trace_id": tr.id if tr else None, "deduplicated": True}
+    body_len = len(getattr(request, "_body", b"") or b"")
+    enforce_creation_limits(db, project, new_bytes=body_len,
+                            new_tokens=(body.prompt_tokens or 0) + (body.completion_tokens or 0))
     agent = resolve_agent(db, project, body.agent_id, body.agent_name, body.framework)
     started = parse_dt(body.started_at) or datetime.now(timezone.utc)
     completed = parse_dt(body.completed_at) if body.completed_at else (datetime.now(timezone.utc) if body.status != "running" else None)
     duration = body.duration_ms
     if duration is None and completed and started:
         duration = int((completed - started).total_seconds() * 1000)
-    e = Execution(project_id=project.id, agent_id=agent.id if agent else None, status=body.status,
+    e = Execution(project_id=project.id, agent_id=agent.id if agent else None, status=body.status, ingest_bytes=body_len,
                   input=to_text(body.input), output=to_text(body.output), model=body.model,
                   prompt_tokens=body.prompt_tokens, completion_tokens=body.completion_tokens,
                   error=body.error, source=body.source or "sdk",
@@ -929,13 +1289,16 @@ def ingest_trace(body: TraceIn, request: Request, response: Response, db: Sessio
             response.status_code = 200
             return {"trace_id": existing_trace.id, "execution_id": existing_trace.execution_id,
                     "agent_id": existing_trace.agent_id, "deduplicated": True}
+    body_len = len(getattr(request, "_body", b"") or b"")
+    enforce_creation_limits(db, project, new_bytes=body_len,
+                            new_tokens=(body.prompt_tokens or 0) + (body.completion_tokens or 0))
     agent = resolve_agent(db, project, body.agent_id, body.agent_name, body.framework)
     started = parse_dt(body.started_at) or datetime.now(timezone.utc)
     completed = parse_dt(body.completed_at) if body.completed_at else (datetime.now(timezone.utc) if body.status != "running" else None)
     duration = body.duration_ms
     if duration is None and completed:
         duration = max(0, int((completed - started).total_seconds() * 1000))
-    e = Execution(project_id=project.id, agent_id=agent.id if agent else None, status=body.status,
+    e = Execution(project_id=project.id, agent_id=agent.id if agent else None, status=body.status, ingest_bytes=body_len,
                   input=to_text(body.input), output=to_text(body.output), model=body.model,
                   prompt_tokens=body.prompt_tokens, completion_tokens=body.completion_tokens,
                   error=body.error, source="sdk", client_execution_id=body.client_trace_id,
@@ -1128,6 +1491,13 @@ async def ingest_otlp_traces(request: Request, db: Session = Depends(get_db)):
     by_trace = {}
     for resource_attrs, scope_name, sp in flat:
         by_trace.setdefault(sp["traceId"].lower(), []).append((resource_attrs, scope_name, sp))
+    # Phase 4 limits: count only traces that would be newly created
+    # (exact replays are deduplicated and never blocked or double-counted).
+    new_trace_ids = [tid for tid in by_trace if not db.query(Trace).filter(
+        Trace.project_id == project.id, Trace.client_trace_id == tid).first()]
+    body_len = len(getattr(request, "_body", b"") or b"")
+    if new_trace_ids:
+        enforce_creation_limits(db, project, new_bytes=body_len, new_executions=len(new_trace_ids))
     traces_created, spans_created, spans_duplicate, trace_ids = 0, 0, 0, []
     executions_to_evaluate = []
     for client_trace_id, items in by_trace.items():
@@ -1148,6 +1518,7 @@ async def ingest_otlp_traces(request: Request, db: Session = Depends(get_db)):
             root = next((sp for _, _, sp in sorted(items, key=lambda it: it[2].get("startTimeUnixNano") or "0") if not sp.get("parentSpanId")), None)
             root_attrs = _otlp_attrs(root.get("attributes")) if root else {}
             e = Execution(project_id=project.id, agent_id=agent.id if agent else None, status="running",
+                          ingest_bytes=body_len // max(1, len(new_trace_ids)),
                           input=to_text(_otlp_first(root_attrs, _OTLP_INPUT_KEYS)),
                           output=to_text(_otlp_first(root_attrs, _OTLP_OUTPUT_KEYS)),
                           model=_otlp_first(root_attrs, _OTLP_MODEL_KEYS), source="opentelemetry",
@@ -1225,6 +1596,230 @@ async def ingest_otlp_traces(request: Request, db: Session = Depends(get_db)):
         if ex: _evaluate_execution_alerts(db, ex)
     return {"traces_created": traces_created, "spans_created": spans_created,
             "spans_duplicate": spans_duplicate, "trace_ids": trace_ids}
+
+# ---------- Phase 4: billing (Stripe-backed; unconfigured => honest 503) ----------
+from .stripe_client import StripeClient, StripeError, verify_webhook_signature
+
+def _stripe_client() -> StripeClient:
+    return StripeClient(STRIPE_SECRET_KEY)
+
+def _billing_org(db: Session, user: Profile, org_id: Optional[str] = None):
+    if org_id:
+        return require_org(db, user, org_id)
+    org = _personal_org(db, user)
+    return org, org_role(db, user, org.id)
+
+def _subscription_out(sub: Subscription):
+    return {"plan": sub.plan, "status": sub.status,
+            "stripe_customer_configured": bool(sub.stripe_customer_id),
+            "stripe_subscription_configured": bool(sub.stripe_subscription_id),
+            "current_period_start": iso(sub.current_period_start),
+            "current_period_end": iso(sub.current_period_end),
+            "cancel_at_period_end": bool(sub.cancel_at_period_end)}
+
+def _usage_out(usage, sub: Subscription):
+    limits = plan_limits(sub.plan)
+    metrics = {}
+    for m in ("executions", "traces", "spans", "tokens", "ingest_bytes", "api_requests"):
+        used = usage[m]
+        metrics[m] = {"used": used, "limit": limits.get(m),
+                      "remaining": max(0, limits[m] - used) if limits.get(m) is not None else None,
+                      "at_or_over_limit": limits.get(m) is not None and used >= limits[m],
+                      "near_limit": limits.get(m) is not None and limits[m] > 0 and used >= 0.8 * limits[m]}
+    return {"metrics": metrics, "tokens_reported": usage["tokens_reported"],
+            "period_start": iso(usage["period_start"]), "period_end": iso(usage["period_end"])}
+
+@app.get("/api/v1/billing/plans")
+def billing_plans(user: Profile = Depends(get_current_user)):
+    return {
+        "billing_configured": stripe_configured(),
+        "webhook_configured": bool(STRIPE_WEBHOOK_SECRET),
+        "usage_policy": USAGE_LIMIT_POLICY,
+        "grace_percent": USAGE_GRACE_PERCENT,
+        "plans": {
+            name: {"limits": plan_limits(name),
+                   "checkout_available": bool(stripe_configured() and stripe_price_for(name))}
+            for name in PLAN_NAMES
+        },
+        "note": "Limits are configurable (PLANS_JSON). Prices are set in Stripe, never hardcoded here.",
+    }
+
+@app.get("/api/v1/billing/subscription")
+def billing_subscription(organization_id: Optional[str] = None, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    org, role = _billing_org(db, user, organization_id)
+    usage = org_usage(db, org)
+    sub = usage["subscription"]
+    return {
+        "organization": _org_out(db, org, role),
+        "subscription": _subscription_out(sub),
+        "plan_limits": plan_limits(sub.plan),
+        "usage": _usage_out(usage, sub),
+        "billing_configured": stripe_configured(),
+        "checkout_available": {name: bool(stripe_configured() and stripe_price_for(name)) for name in ("pro", "team")},
+        "manage_available": bool(stripe_configured() and sub.stripe_customer_id),
+    }
+
+class CheckoutIn(BaseModel):
+    plan: str = Field(..., pattern=r"^(pro|team)$")
+    organization_id: Optional[str] = None
+
+class PortalIn(BaseModel):
+    organization_id: Optional[str] = None
+
+def _frontend_url(path: str, env_value: str) -> str:
+    if env_value:
+        return env_value
+    base = (FRONTEND_ORIGINS[0] if FRONTEND_ORIGINS else "http://localhost:3000").rstrip("/")
+    return base + path
+
+@app.post("/api/v1/billing/checkout")
+def billing_checkout(body: CheckoutIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    org, _ = _billing_org(db, user, body.organization_id)
+    # Checkout modifies billing: owner/admin only (member role is read-only billing).
+    _, role = _billing_org(db, user, body.organization_id)
+    if role == "member":
+        raise HTTPException(403, "Only organization owners/admins can change the plan.")
+    price_id = stripe_price_for(body.plan)
+    if not stripe_configured() or not price_id:
+        raise HTTPException(503, {"code": "billing_not_configured",
+                                  "message": "Online billing is not configured on this instance yet (no Stripe keys/prices set). Your current plan stays in effect."})
+    sub = _ensure_subscription(db, org); db.flush()
+    try:
+        session = _stripe_client().create_checkout_session(
+            price_id=price_id,
+            success_url=_frontend_url("/billing?checkout=success", STRIPE_SUCCESS_URL),
+            cancel_url=_frontend_url("/billing?checkout=canceled", STRIPE_CANCEL_URL),
+            organization_id=org.id,
+            customer_id=sub.stripe_customer_id or None,
+        )
+    except StripeError as e:
+        raise HTTPException(502, f"Payment provider error: {e}")
+    # NOTE: nothing is marked paid here. Subscription state changes only
+    # when a verified Stripe webhook arrives.
+    return {"checkout_url": session.get("url"), "session_id": session.get("id")}
+
+@app.post("/api/v1/billing/portal")
+def billing_portal(body: PortalIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    org, role = _billing_org(db, user, body.organization_id)
+    if role == "member":
+        raise HTTPException(403, "Only organization owners/admins can manage billing.")
+    if not stripe_configured():
+        raise HTTPException(503, {"code": "billing_not_configured",
+                                  "message": "Online billing is not configured on this instance yet."})
+    sub = _ensure_subscription(db, org)
+    if not sub.stripe_customer_id:
+        raise HTTPException(400, "No Stripe billing customer exists for this organization yet. Start a checkout first.")
+    try:
+        session = _stripe_client().create_billing_portal_session(
+            customer_id=sub.stripe_customer_id,
+            return_url=_frontend_url("/billing", STRIPE_PORTAL_RETURN_URL),
+        )
+    except StripeError as e:
+        raise HTTPException(502, f"Payment provider error: {e}")
+    return {"portal_url": session.get("url")}
+
+def _plan_from_price(price_id: Optional[str], current: str) -> str:
+    if price_id and price_id == STRIPE_PRICE_PRO: return "pro"
+    if price_id and price_id == STRIPE_PRICE_TEAM: return "team"
+    return current
+
+def _sync_subscription(db: Session, obj: dict, org_hint: Optional[str] = None):
+    """Upsert our Subscription from a Stripe subscription/checkout object.
+    Only called with administratively verified webhook data."""
+    if not isinstance(obj, dict):
+        return None
+    stripe_sub_id = obj.get("id") if obj.get("object") == "subscription" else None
+    sub = None
+    if stripe_sub_id:
+        sub = db.query(Subscription).filter(Subscription.stripe_subscription_id == stripe_sub_id).first()
+    metadata = obj.get("metadata") or {}
+    org_id = org_hint or metadata.get("organization_id")
+    if not sub and org_id:
+        org = db.query(Organization).filter(Organization.id == org_id).first()
+        if org:
+            sub = _ensure_subscription(db, org)
+    if not sub:
+        cust = obj.get("customer")
+        if cust:
+            sub = db.query(Subscription).filter(Subscription.stripe_customer_id == cust).first()
+    if not sub:
+        return None
+    if obj.get("object") == "subscription":
+        sub.stripe_subscription_id = stripe_sub_id
+        customer = obj.get("customer")
+        sub.stripe_customer_id = customer if isinstance(customer, str) else sub.stripe_customer_id
+        status_map = {"active": "active", "trialing": "trialing", "past_due": "past_due",
+                      "unpaid": "past_due", "canceled": "canceled", "incomplete": "incomplete",
+                      "incomplete_expired": "canceled", "paused": "past_due"}
+        sub.status = status_map.get(obj.get("status"), sub.status)
+        price_id = None
+        items = ((obj.get("items") or {}).get("data") or [])
+        if items:
+            price_id = ((items[0].get("price") or {}).get("id"))
+        if sub.status == "canceled":
+            sub.plan = "free"
+        else:
+            sub.plan = _plan_from_price(price_id, sub.plan)
+        def _ts(v):
+            try: return datetime.fromtimestamp(int(v), tz=timezone.utc) if v else None
+            except (TypeError, ValueError, OSError): return None
+        sub.current_period_start = _ts(obj.get("current_period_start")) or sub.current_period_start
+        sub.current_period_end = _ts(obj.get("current_period_end")) or sub.current_period_end
+        sub.cancel_at_period_end = bool(obj.get("cancel_at_period_end"))
+    else:
+        # checkout.session.completed: attach IDs only; status/plan wait for
+        # the subscription webhook (a redirect/session alone proves nothing).
+        if stripe_sub_id: sub.stripe_subscription_id = stripe_sub_id
+        cust = obj.get("customer")
+        if isinstance(cust, str): sub.stripe_customer_id = cust
+    sub.updated_at = datetime.now(timezone.utc)
+    db.flush()
+    return sub
+
+@app.post("/api/v1/billing/webhook")
+async def billing_webhook(request: Request, db: Session = Depends(get_db)):
+    if not STRIPE_WEBHOOK_SECRET:
+        raise HTTPException(503, {"code": "billing_not_configured", "message": "Webhook secret is not configured on this instance."})
+    payload = getattr(request, "_body", None)
+    if payload is None:
+        payload = await request.body()
+    if not verify_webhook_signature(payload, request.headers.get("stripe-signature", ""), STRIPE_WEBHOOK_SECRET):
+        raise HTTPException(400, "Invalid webhook signature.")
+    try:
+        event = json.loads(payload)
+    except Exception:
+        raise HTTPException(400, "Invalid webhook payload.")
+    event_id = event.get("id")
+    if not event_id:
+        raise HTTPException(400, "Webhook event is missing an id.")
+    # Idempotency: the ledger row is the dedupe key (unique constraint).
+    if db.query(StripeEvent).filter(StripeEvent.stripe_event_id == event_id).first():
+        return {"received": True, "duplicate": True}
+    db.add(StripeEvent(stripe_event_id=event_id, event_type=event.get("type") or "unknown"))
+    obj = (event.get("data") or {}).get("object") or {}
+    etype = event.get("type") or ""
+    try:
+        if etype.startswith("customer.subscription."):
+            _sync_subscription(db, obj)
+        elif etype == "checkout.session.completed":
+            org_hint = ((obj.get("metadata") or {}).get("organization_id")
+                        or (((obj.get("subscription") or {}).get("metadata") or {}).get("organization_id")
+                            if isinstance(obj.get("subscription"), dict) else None))
+            sub_obj = obj.get("subscription") if isinstance(obj.get("subscription"), dict) else {"object": "checkout_session", "customer": obj.get("customer"), "metadata": obj.get("metadata") or {}}
+            if isinstance(obj.get("subscription"), str):
+                sub_obj["id"] = obj["subscription"]
+            _sync_subscription(db, sub_obj, org_hint=org_hint)
+        elif etype == "invoice.payment_failed":
+            sid = obj.get("subscription")
+            if isinstance(sid, str):
+                sub = db.query(Subscription).filter(Subscription.stripe_subscription_id == sid).first()
+                if sub:
+                    sub.status = "past_due"; sub.updated_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"received": True}
 
 # ---------- Phase 2: trace reads (dashboard auth) ----------
 def _trace_summary(db, t: Trace):

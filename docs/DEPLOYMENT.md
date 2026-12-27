@@ -101,3 +101,41 @@ Notes:
 | Alert email_status "not_configured" | Expected without SMTP: set `SMTP_HOST` (and usually `SMTP_PORT/USER/PASSWORD/FROM`), or the rule/user preference has email disabled (`skipped`). In-app alert still delivered. |
 | Alert not firing for cost/token rule | Rule only fires on reported, priced data — unknown model pricing or missing tokens means "Unavailable", never an invented threshold breach. Check agent scope and cooldown. |
 | Agent shows "inactive" right after registering | Correct: status derives from telemetry recency (`AGENT_ACTIVE_MINUTES`), never registration. Send a real trace from the agent. |
+
+---
+
+## Phase 4 notes (organizations, plans, usage limits, Stripe billing, retention)
+
+### Migration 004 (additive)
+Run `supabase/migrations/004_phase4.sql` in order after 001–003 (Supabase SQL editor or `psql`). It creates `organizations`, `organization_members`, `organization_invitations`, `subscriptions`, `stripe_events`, `api_request_counters`; adds `projects.organization_id` (nullable) and `executions.ingest_bytes`; backfills a personal organization + owner membership + Free subscription for every existing user; widens `owns_project()` so organization members see shared projects. No data is deleted; rolling back code does not require a DB downgrade (new tables are simply unused). Snapshot before migrating (§1.3).
+
+New/changed env vars (see `.env.example` / `render.yaml`):
+- `PLANS_JSON` — optional overrides like `{"free":{"executions":20000}}` (plan → metric → limit). Invalid JSON falls back to defaults; unknown plans/metrics are ignored.
+- `USAGE_LIMIT_POLICY=block|warn` — at a plan limit, `block` rejects NEW trace/execution creation with HTTP 402 (clear JSON body: code/metric/plan/limit/used/policy/message). Already-started traces still accept spans/completion; exact replays are never blocked; existing API keys keep working for dashboard/other endpoints. `warn` accepts everything and reports overage in Billing & Usage. `USAGE_GRACE_PERCENT` adds headroom (e.g. 10 = 10% over).
+- Stripe (optional): `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM`, optional `STRIPE_SUCCESS_URL`/`STRIPE_CANCEL_URL`/`STRIPE_PORTAL_RETURN_URL`. **Billing is live only when these are set.** Without them checkout/portal return 503 `billing_not_configured` and the UI says so — plan limits are enforced either way. Prices are never hardcoded; they live in Stripe.
+- `DATA_RETENTION_DAYS` — retention window for telemetry (0 = disabled).
+
+### Stripe setup (when you're ready to charge)
+1. In Stripe, create Products/Prices for Pro and Team; copy the Price IDs into `STRIPE_PRICE_PRO` / `STRIPE_PRICE_TEAM` (never commit secrets).
+2. Set `STRIPE_SECRET_KEY` (use a restricted key if preferred) and `STRIPE_WEBHOOK_SECRET`.
+3. Add a webhook endpoint: `https://<your-backend>/api/v1/billing/webhook` with events `customer.subscription.created/updated/deleted`, `checkout.session.completed`, `invoice.payment_failed`.
+4. Test with Stripe CLI: `stripe listen --forward-to localhost:8000/api/v1/billing/webhook`, then run a checkout. Watch `stripe_events` — duplicate events are idempotent (always 200 with `duplicate: true`).
+Important: only verified webhooks change plan/status. A successful checkout redirect changes nothing by itself.
+
+### Usage metering definitions (what the counters mean)
+- **executions/traces/spans**: rows created in the billing period (subscription period when Stripe sets one, else UTC calendar month).
+- **tokens**: sum of *reported* prompt+completion tokens only; traces that never reported tokens count 0 (`tokens_reported` flag distinguishes "none reported" from "reported 0").
+- **ingest_bytes**: HTTP body bytes of accepted trace/execution *creation* payloads (OTEL: split across newly created traces in the batch).
+- **api_requests**: authenticated ingestion calls per day (one per `X-API-Key` request, including requests later rejected for limits — they were authenticated API calls).
+
+### Retention (scheduled job)
+`cd backend && python -m scripts.retention --days 90` (or set `DATA_RETENTION_DAYS` and run without flags). Deletes executions older than the window with their events/traces/spans/alerts, plus stale daily API counters. Organization/subscription/billing records are never touched. Schedule it with cron/Render Cron Job; it refuses to run with a non-positive day count.
+
+### Organizations & invitations
+Every user gets a personal organization at signup (existing users are backfilled). Projects optionally carry `organization_id`; members (owner/admin/member) can access org projects. Invitation tokens are shown once, stored only as SHA-256 hashes, expire in 7 days, and are single-use. Invitation *email delivery* is not wired — share the token securely out-of-band (UI says this).
+
+### Known limitations (Phase 4)
+- Usage at limits counts creation-time projections; a single large batch (OTEL) may slightly overshoot a span/token metric — spans/completions of started traces are never rejected under `block`.
+- `ingest_bytes` for executions created before Phase 4 is 0 (no history retained).
+- Billing period = calendar month until Stripe webhooks set explicit period dates.
+- No proration engine: plan changes take effect at the next verified webhook; use the Stripe portal for mid-cycle changes (Stripe handles proration there).

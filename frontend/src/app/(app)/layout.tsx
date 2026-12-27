@@ -2,7 +2,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { BarChart3, Bell, Bot, Cable, LayoutDashboard, ListOrdered, LogOut, Settings, Workflow } from "lucide-react";
+import { BarChart3, Bell, Bot, Cable, CreditCard, LayoutDashboard, ListOrdered, LogOut, Settings, Users, Workflow } from "lucide-react";
 import { Logo } from "@/components/logo";
 import { ThemeToggle } from "@/components/theme";
 import { useAuth } from "@/lib/auth";
@@ -17,6 +17,8 @@ const NAV = [
   { href: "/compare", label: "Compare Agents", icon: BarChart3 },
   { href: "/alerts", label: "Alerts", icon: Bell },
   { href: "/connect", label: "Connect Agent", icon: Cable },
+  { href: "/organization", label: "Organization", icon: Users },
+  { href: "/billing", label: "Billing & Usage", icon: CreditCard },
   { href: "/settings", label: "Settings", icon: Settings },
 ];
 

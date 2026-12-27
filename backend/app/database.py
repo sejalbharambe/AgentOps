@@ -17,6 +17,8 @@ _ADDED_COLUMNS = {
     "profiles": {"display_name": "VARCHAR"},
     "agents": {"integration_type": "VARCHAR"},
     "spans": {"parent_client_span_id": "VARCHAR"},
+    "projects": {"organization_id": "VARCHAR"},
+    "executions": {"ingest_bytes": "INTEGER"},
 }
 
 def ensure_added_columns():

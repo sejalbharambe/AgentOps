@@ -23,6 +23,7 @@ export default function LandingPage() {
             <a href="#features" className="hover:text-zinc-900 dark:hover:text-white">Features</a>
             <a href="#how" className="hover:text-zinc-900 dark:hover:text-white">How it works</a>
             <a href="#integrations" className="hover:text-zinc-900 dark:hover:text-white">Integrations</a>
+            <a href="#pricing" className="hover:text-zinc-900 dark:hover:text-white">Pricing</a>
           </nav>
           <div className="flex items-center gap-2">
             <ThemeToggle />
@@ -131,12 +132,36 @@ with client.trace(agent_name="Customer Support Agent",
             <h2 className="text-3xl font-semibold tracking-tight">Works with the agents you already have</h2>
             <p className="mt-3 text-zinc-600 dark:text-zinc-400">Any agent that can make an HTTPS request — or any Python agent using our SDK. LangChain, LangGraph, custom code, or your own framework: if it can send events, AgentOps can monitor it.</p>
             <div className="mt-8 flex flex-wrap justify-center gap-2">
-              {["Python SDK", "HTTP ingestion API", "LangChain", "LangGraph", "OpenAI", "Anthropic", "Custom agents"].map((x) => (
+              {["Python SDK", "JavaScript / TypeScript SDK", "HTTP ingestion API", "OpenTelemetry (OTLP/JSON)", "LangChain", "LangGraph", "OpenAI", "Anthropic", "Custom agents"].map((x) => (
                 <span key={x} className="rounded-full border border-zinc-200 px-3 py-1 text-sm dark:border-zinc-800">{x}</span>
               ))}
             </div>
             <p className="mt-6 flex items-center justify-center gap-2 text-sm text-zinc-500"><Search className="h-4 w-4" /> AgentOps monitors agents through supported integrations only — it never claims automatic access to platforms that don’t expose one.</p>
             <div className="mt-10"><Link href={user ? "/dashboard" : "/signup"}><Button size="lg">Start monitoring <ArrowRight className="h-4 w-4" /></Button></Link></div>
+          </div>
+        </section>
+
+        <section id="pricing" className="border-t border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/40">
+          <div className="mx-auto max-w-6xl px-4 py-24 sm:px-6">
+            <h2 className="text-center text-3xl font-semibold tracking-tight">Simple, usage-based plans</h2>
+            <p className="mx-auto mt-3 max-w-2xl text-center text-zinc-600 dark:text-zinc-400">Every plan includes full traces, nested spans, alerts, and all integrations. Limits below are per organization, per month — upgrade any time in Billing, downgrade or cancel in the billing portal.</p>
+            <div className="mt-12 grid gap-6 md:grid-cols-3">
+              {[
+                { name: "Free", price: "Free", features: ["5,000 executions / month", "25,000 spans / month", "500K tokens of reported usage", "All integrations & Trace Explorer", "Failure alerts + notification center", "1 personal organization"] },
+                { name: "Pro", price: "Paid plan", features: ["50,000 executions / month", "250,000 spans / month", "5M tokens of reported usage", "Everything in Free", "Higher ingestion & API limits", "Priority processing paths"] },
+                { name: "Team", price: "Paid plan", features: ["250,000 executions / month", "1.25M spans / month", "25M tokens of reported usage", "Everything in Pro", "Organizations, roles & invitations", "Organization-level billing & usage"] },
+              ].map((p) => (
+                <div key={p.name} className="rounded-2xl border border-zinc-200 bg-white px-6 py-6 dark:border-zinc-800 dark:bg-zinc-950">
+                  <h3 className="text-lg font-semibold">{p.name}</h3>
+                  <p className="mt-1 text-sm text-zinc-500">{p.price}</p>
+                  <ul className="mt-5 space-y-2 text-sm text-zinc-600 dark:text-zinc-300">
+                    {p.features.map((f) => <li key={f} className="flex gap-2"><span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />{f}</li>)}
+                  </ul>
+                </div>
+              ))}
+            </div>
+            <p className="mx-auto mt-8 max-w-2xl text-center text-xs text-zinc-500">Paid checkout is enabled per deployment by the instance owner (Stripe). Until then, paid plans show their limits honestly in-app without a checkout button. Usage is always calculated from your actual stored telemetry — successes, failures, and everything between.</p>
+            <div className="mt-8 text-center"><Link href={user ? "/dashboard" : "/signup"}><Button size="lg">Start free <ArrowRight className="h-4 w-4" /></Button></Link></div>
           </div>
         </section>
       </main>

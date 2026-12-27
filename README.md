@@ -145,9 +145,10 @@ Without Supabase configured everything still runs end-to-end on SQLite + local a
 ## Tests
 
 ```bash
-cd backend && python -m pytest tests/ -q   # 57 tests: journey, auth, cross-user isolation,
+cd backend && python -m pytest tests/ -q   # 67 tests: journey, auth, cross-user isolation,
                                            # API-key lifecycle, ingestion, rate limiting, SDKs,
-                                           # Phase 2 tracing/analytics/alerts, Phase 3 OTLP
+                                           # Phase 2 tracing/analytics/alerts, Phase 3 OTLP,
+                                           # Phase 4 orgs/limits/Stripe webhooks/retention
 cd sdk-js && npm install && npm test       # 9 JS SDK unit tests (node:test, fake transport)
 ```
 
@@ -173,3 +174,10 @@ Runnable samples: `examples/sample_agent.py`, `examples/node_sample.mjs`, `examp
 - Alert email requires self-configured SMTP (`SMTP_*`); there is no hosted email provider, SMS, Slack, or webhook delivery.
 - Comparison values that were never reported (tokens for agents that don't send usage, costs for unpriced models) show “Unavailable” — they are not borrowed across agents.
 - See [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) for the full Phase 1.5 findings list and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the production checklist and troubleshooting guide.
+
+## SaaS readiness (Phase 4)
+
+- **Organizations**: every user gets a personal organization at signup (existing users backfilled); create more, invite members (owner/admin/member) with single-use hashed tokens, and scope projects with `organization_id`. Personal projects and membership access keep working.
+- **Plans & usage limits**: Free/Pro/Team with configurable limits (`PLANS_JSON`). Usage (executions, traces, spans, reported tokens, ingestion bytes, API requests) is calculated from stored telemetry per billing period. At a limit, new trace creation returns `402 usage_limit_exceeded` (started traces still complete; `warn` policy accepts + reports). See **Billing & Usage** in the dashboard.
+- **Stripe billing**: checkout sessions, billing portal, and signature-verified, idempotent webhooks that are the *only* thing that changes plan/status. Without Stripe env vars, billing is honestly unconfigured (503 + disabled UI) while limits still enforce. Prices are never hardcoded. Setup: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) Phase 4 notes.
+- **Retention**: `cd backend && python -m scripts.retention --days N` deletes telemetry older than the window (org/billing records untouched).
