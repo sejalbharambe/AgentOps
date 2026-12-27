@@ -1,7 +1,7 @@
 "use client";
 import * as React from "react";
 import Link from "next/link";
-import { Activity, AlertTriangle, Bell, Bot, Cable, CheckCircle2, Coins, Gauge, ListOrdered, Timer, XCircle, Zap } from "lucide-react";
+import { Activity, AlertTriangle, Bell, Bot, Cable, CheckCircle2, Circle, Coins, Gauge, ListOrdered, Timer, X, XCircle, Zap } from "lucide-react";
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, fmtCost, fmtDate, fmtDuration, fmtNum, agentTone, type Overview } from "@/lib/api";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -26,6 +26,7 @@ export default function DashboardPage() {
   const [to, setTo] = React.useState("");
   const [data, setData] = React.useState<Overview | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [onboardDismissed, setOnboardDismissed] = React.useState(() => typeof window !== "undefined" && localStorage.getItem("ao_onboard_dismissed") === "1");
 
   React.useEffect(() => {
     const p = new URLSearchParams();
@@ -44,6 +45,12 @@ export default function DashboardPage() {
 
   const t = data.totals;
   const isEmpty = t.executions === 0;
+  const anyExecutionsEver = (data.agents || []).some((a) => (a.execution_count ?? 0) > 0);
+  const onboardingSteps = [
+    { label: "Create a project", desc: "Projects hold your agents, ingestion keys, and telemetry.", done: projects.length > 0, href: "/connect", cta: "Create one on Connect Agent" },
+    { label: "Connect your agent", desc: "Python or JavaScript/TypeScript SDK, plain HTTP, or an OpenTelemetry exporter.", done: (data.agent_count ?? 0) > 0, href: "/connect", cta: "Open connection guide" },
+    { label: "Send a test execution", desc: "Run the quickstart or the labelled test event — it appears here seconds later.", done: anyExecutionsEver, href: "/connect", cta: "Send a test event" },
+  ];
   const pieData = [{ name: "Success", value: t.success }, { name: "Failed", value: t.failed }, { name: "Running", value: t.running }].filter((d) => d.value > 0);
   const tooltipStyle = { borderRadius: 10, border: "1px solid #e4e4e7", fontSize: 12 };
   const periodLabel = preset === "custom" ? `${from || ""} → ${to || ""}` : `Last ${preset === "1" ? "24 hours" : preset + " days"}`;
@@ -65,10 +72,28 @@ export default function DashboardPage() {
     <>
       <PageHeader title="Overview" description="Live metrics from executions your agents have sent to AgentOps." action={filters} />
 
-      {isEmpty && (
-        <div className="mb-6"><EmptyState icon={Cable} title="Connect your first agent"
-          description="No executions in this period. Create a project, register an agent, generate an ingestion key, then run your agent with the SDK — its executions will appear here."
-          actionHref="/connect" actionLabel="Connect an agent" /></div>
+      {onboardingSteps.some((s) => !s.done) && !onboardDismissed && (
+        <Card className="mb-6"><CardContent className="py-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold">Get your first agent reporting</h2>
+              <p className="mt-0.5 text-xs text-zinc-500">Three steps, all from real account state — each checks off automatically as you complete it.</p>
+            </div>
+            <button onClick={() => { localStorage.setItem("ao_onboard_dismissed", "1"); setOnboardDismissed(true); }} aria-label="Dismiss getting-started checklist" className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800"><X className="h-4 w-4" /></button>
+          </div>
+          <ol className="mt-3 grid gap-2 sm:grid-cols-3">
+            {onboardingSteps.map((s, i) => (
+              <li key={s.label} className={`rounded-xl border px-3.5 py-3 ${s.done ? "border-emerald-200 bg-emerald-50/60 dark:border-emerald-900 dark:bg-emerald-950/30" : "border-zinc-200 dark:border-zinc-800"}`}>
+                <p className="flex items-center gap-2 text-sm font-medium">
+                  {s.done ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" /> : <Circle className="h-4 w-4 shrink-0 text-zinc-300" />}
+                  {i + 1}. {s.label}
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-zinc-500">{s.desc}</p>
+                {!s.done && <Link href={s.href} className="mt-2 inline-block text-xs font-medium underline-offset-2 hover:underline">{s.cta} →</Link>}
+              </li>
+            ))}
+          </ol>
+        </CardContent></Card>
       )}
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">

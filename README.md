@@ -145,7 +145,7 @@ Without Supabase configured everything still runs end-to-end on SQLite + local a
 ## Tests
 
 ```bash
-cd backend && python -m pytest tests/ -q   # 82 tests: journey, auth, cross-user isolation,
+cd backend && python -m pytest tests/ -q   # 87 tests: journey, auth, cross-user isolation,
                                            # API-key lifecycle, ingestion, rate limiting, SDKs,
                                            # Phase 2 tracing/analytics/alerts, Phase 3 OTLP,
                                            # Phase 4 orgs/limits/Stripe webhooks/retention,

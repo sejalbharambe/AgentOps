@@ -7,7 +7,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, or_
+from sqlalchemy import desc, or_, func, case, and_
+from sqlalchemy.sql.functions import coalesce
 
 from .config import (
     FRONTEND_ORIGINS, SUPABASE_URL, ENVIRONMENT, IS_PRODUCTION, ALLOW_LOCAL_AUTH,
@@ -302,6 +303,49 @@ def agent_out(db, a: Agent):
             "success_rate": stats["success_rate"], "avg_duration_ms": stats["avg_duration_ms"],
             "total_tokens": stats["total_tokens"], "estimated_cost": stats["estimated_cost"],
             "latest_execution": exec_out(latest) if latest else None}
+
+def agents_out(db, agents):
+    """Batched agent_out for lists: grouped SQL aggregates + one latest-per-agent
+    join instead of per-agent count/stats/latest queries (Phase 6 N+1 fix).
+    Output shapes and semantics match agent_out exactly."""
+    agents = list(agents)
+    if not agents: return []
+    ids = [a.id for a in agents]
+    agg = {}
+    rows = (db.query(Execution.agent_id,
+                     func.count(Execution.id),
+                     func.sum(case((Execution.status == "success", 1), else_=0)),
+                     func.sum(case((Execution.status == "failed", 1), else_=0)),
+                     func.avg(Execution.duration_ms),
+                     func.sum(case((or_(Execution.prompt_tokens.isnot(None), Execution.completion_tokens.isnot(None)),
+                                    coalesce(Execution.prompt_tokens, 0) + coalesce(Execution.completion_tokens, 0)), else_=0)),
+                     func.sum(Execution.estimated_cost))
+            .filter(Execution.agent_id.in_(ids)).group_by(Execution.agent_id).all())
+    for aid, total, succ, failed, avg_dur, toks, cost in rows:
+        agg[aid] = {"total": total or 0, "success": int(succ or 0), "failed": int(failed or 0),
+                    "avg_duration_ms": round(avg_dur) if avg_dur is not None else None,
+                    "total_tokens": int(toks) if toks else None,
+                    "estimated_cost": round(cost, 6) if cost is not None else None}
+    subq = (db.query(Execution.agent_id, func.max(Execution.started_at).label("mx"))
+            .filter(Execution.agent_id.in_(ids)).group_by(Execution.agent_id).subquery())
+    latest_by_agent = {}
+    for e in (db.query(Execution)
+              .join(subq, and_(Execution.agent_id == subq.c.agent_id, Execution.started_at == subq.c.mx)).all()):
+        latest_by_agent.setdefault(e.agent_id, e)
+    out = []
+    for a in agents:
+        s = agg.get(a.id, {"total": 0, "success": 0, "failed": 0, "avg_duration_ms": None, "total_tokens": None, "estimated_cost": None})
+        latest = latest_by_agent.get(a.id)
+        out.append({"id": a.id, "project_id": a.project_id, "name": a.name, "description": a.description or "",
+                    "framework": a.framework or "custom", "integration_type": a.integration_type or "custom",
+                    "created_at": iso(a.created_at), "last_seen_at": iso(a.last_seen_at),
+                    "status": agent_status(a), "execution_count": s["total"],
+                    "successful_executions": s["success"], "failed_executions": s["failed"],
+                    "success_rate": round(s["success"] / s["total"] * 100, 1) if s["total"] else None,
+                    "avg_duration_ms": s["avg_duration_ms"],
+                    "total_tokens": s["total_tokens"], "estimated_cost": s["estimated_cost"],
+                    "latest_execution": exec_out(latest) if latest else None})
+    return out
 
 def require_project(db: Session, user: Profile, project_id: str) -> Project:
     p = db.query(Project).filter(Project.id == project_id).first()
@@ -837,7 +881,7 @@ def list_agents(project_id: Optional[str] = None, user: Profile = Depends(get_cu
         require_project(db, user, project_id); q = q.filter(Agent.project_id == project_id)
     else:
         q = q.filter(Agent.project_id.in_(user_project_ids(db, user)))
-    return [agent_out(db, a) for a in q.order_by(desc(Agent.created_at)).all()]
+    return agents_out(db, q.order_by(desc(Agent.created_at)).all())
 
 @app.get("/api/v1/agents/{agent_id}")
 def get_agent(agent_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -2312,7 +2356,7 @@ def overview(project_id: Optional[str] = None, days: int = Query(14, ge=1, le=90
         series = _bucket_series(lambda r: _aware(r.started_at).replace(minute=0, second=0, microsecond=0).isoformat(), hour_keys)
     else:
         series = _daily_series(rows, start, end)
-    agents = [agent_out(db, a) for a in db.query(Agent).filter(Agent.project_id.in_(pids)).all()]
+    agents = agents_out(db, db.query(Agent).filter(Agent.project_id.in_(pids)).all())
     recent = sorted(rows, key=lambda r: r.started_at, reverse=True)[:10]
     agent_map = {a.id: a.name for a in db.query(Agent).filter(Agent.project_id.in_(pids)).all()}
     def with_name(e):

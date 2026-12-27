@@ -167,3 +167,13 @@ Set `AI_PROVIDER=openai`, `AI_API_KEY`, optionally `AI_MODEL`/`AI_BASE_URL`. The
 - Health trend factors need a previous equal window with samples; newer agents score on success rate alone (renormalized, disclosed in the breakdown).
 - Performance grouping uses `(span_type, name)` as reported by your instrumentation; inconsistent span names fragment the analysis.
 - AI explanations depend on the configured provider's accuracy; they are never presented as verified facts.
+
+---
+
+## Phase 6 verification notes
+
+- Migrations must now be applied in order **001 → 002 → 003 → 004 → 005 → 006**. `006_phase6.sql` adds only composite indexes (`executions(agent_id, started_at)`, `spans(project_id, started_at)`, `traces(agent_id, started_at)`); it is safe to run on a live database and safe to skip on rollback.
+- Agent list/overview serialization is batched (`agents_out` grouped aggregates) — watch for identical response shapes; `total_tokens` is `null` (Unavailable) exactly when no tokens were ever reported, matching prior semantics.
+- Full launch sequence (accounts, env, Stripe, cron, legal placeholders, smoke tests): `docs/LAUNCH_CHECKLIST.md`.
+- `/privacy` and `/terms` are **drafts with bracketed placeholders** — they must be completed and legally reviewed by the operator before public launch. No legal review has occurred.
+- Phase 6 security regression tests (`backend/tests/test_phase6.py`) lock in cross-user isolation on intelligence endpoints, API-key one-time-display hygiene, webhook edge cases (missing/garbage signature, malformed JSON with valid signature), production CORS wildcard rejection, and owner-only organization deletion. This is an in-repo review, not an independent penetration test.

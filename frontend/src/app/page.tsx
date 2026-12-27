@@ -24,6 +24,7 @@ export default function LandingPage() {
             <a href="#how" className="hover:text-zinc-900 dark:hover:text-white">How it works</a>
             <a href="#integrations" className="hover:text-zinc-900 dark:hover:text-white">Integrations</a>
             <a href="#pricing" className="hover:text-zinc-900 dark:hover:text-white">Pricing</a>
+            <a href="#faq" className="hover:text-zinc-900 dark:hover:text-white">FAQ</a>
           </nav>
           <div className="flex items-center gap-2">
             <ThemeToggle />
@@ -83,7 +84,7 @@ export default function LandingPage() {
               { icon: FileSearch, t: "Execution traces", d: "Every run with its recorded input, output, model, status and timing — searchable and filterable." },
               { icon: GitBranch, t: "Tool & LLM timeline", d: "See the LLM calls and tool invocations your agent actually recorded, in order." },
               { icon: Coins, t: "Tokens & estimated cost", d: "Token usage captured from your provider; costs estimated from configurable list pricing, clearly labelled. Never invented." },
-              { icon: Timer, t: "Performance trends", d: "Execution volume, success vs failure and duration trends over time, from real telemetry." },
+              { icon: Timer, t: "Anomalies, health & trends", d: "Detectors compare each agent against its own history; health scores and insights explain the measured reasons — no guesswork." },
               { icon: TriangleAlert, t: "Error visibility", d: "Failed executions and recorded errors surfaced on the dashboard the moment they happen." },
               { icon: KeyRound, t: "Secure ingestion keys", d: "Per-project API keys, hashed at rest, shown once, revocable and rotatable at any time." },
             ].map((f) => (
@@ -148,8 +149,8 @@ with client.trace(agent_name="Customer Support Agent",
             <div className="mt-12 grid gap-6 md:grid-cols-3">
               {[
                 { name: "Free", price: "Free", features: ["5,000 executions / month", "25,000 spans / month", "500K tokens of reported usage", "All integrations & Trace Explorer", "Failure alerts + notification center", "1 personal organization"] },
-                { name: "Pro", price: "Paid plan", features: ["50,000 executions / month", "250,000 spans / month", "5M tokens of reported usage", "Everything in Free", "Higher ingestion & API limits", "Priority processing paths"] },
-                { name: "Team", price: "Paid plan", features: ["250,000 executions / month", "1.25M spans / month", "25M tokens of reported usage", "Everything in Pro", "Organizations, roles & invitations", "Organization-level billing & usage"] },
+                { name: "Pro", price: "Paid plan · price shown at checkout", features: ["50,000 executions / month", "250,000 spans / month", "5M tokens of reported usage", "Everything in Free", "Higher ingestion & API limits", "Priority processing paths"] },
+                { name: "Team", price: "Paid plan · price shown at checkout", features: ["250,000 executions / month", "1.25M spans / month", "25M tokens of reported usage", "Everything in Pro", "Organizations, roles & invitations", "Organization-level billing & usage"] },
               ].map((p) => (
                 <div key={p.name} className="rounded-2xl border border-zinc-200 bg-white px-6 py-6 dark:border-zinc-800 dark:bg-zinc-950">
                   <h3 className="text-lg font-semibold">{p.name}</h3>
@@ -164,13 +165,32 @@ with client.trace(agent_name="Customer Support Agent",
             <div className="mt-8 text-center"><Link href={user ? "/dashboard" : "/signup"}><Button size="lg">Start free <ArrowRight className="h-4 w-4" /></Button></Link></div>
           </div>
         </section>
+
+        <section id="faq" className="mx-auto max-w-3xl px-4 py-24 sm:px-6">
+          <h2 className="text-center text-3xl font-semibold tracking-tight">Frequently asked questions</h2>
+          <div className="mt-10 space-y-3">
+            {[
+              { q: "Is AgentOps an agent builder?", a: "No. AgentOps is observability for agents you build elsewhere. Your agents keep running in your own stack; AgentOps receives their telemetry through supported integrations and helps you understand, diagnose, and improve them." },
+              { q: "Which integrations are supported?", a: "Python SDK, JavaScript/TypeScript SDK, a plain HTTP ingestion API, and OpenTelemetry (OTLP/JSON, traces — see the docs for the exact supported subset). Anything that can send HTTPS requests can report to AgentOps." },
+              { q: "Does AgentOps automatically access ChatGPT custom GPTs or skills?", a: "No — and it doesn't claim to. Closed platforms that don't expose an integration can't be monitored automatically. AgentOps only receives telemetry that your agents explicitly send through a supported connection you configure." },
+              { q: "How is cost calculated? What about models without pricing?", a: "Costs are estimates from configurable list pricing applied to the token usage your agents report. If a model has no configured pricing, its cost shows as Unavailable — AgentOps never invents a price. Insights label pricing-derived figures as estimates." },
+              { q: "Can I self-host AgentOps?", a: "Yes. The backend deployment is described in the documentation (Render blueprint included), with Supabase for Postgres/Auth or a local SQLite + local-auth evaluation mode. Plan limits and usage metering work the same either way." },
+              { q: "What happens when an agent hits its plan limit?", a: "By default, new trace creation pauses with a clear 402 response until the next period or an upgrade — already-started traces still complete, and nothing accepted is discarded. Deployments can switch to a warn-only policy in configuration." },
+            ].map((f) => (
+              <details key={f.q} className="rounded-xl border border-zinc-200 px-5 py-4 dark:border-zinc-800">
+                <summary className="cursor-pointer font-medium">{f.q}</summary>
+                <p className="mt-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">{f.a}</p>
+              </details>
+            ))}
+          </div>
+        </section>
       </main>
 
       <footer className="border-t border-zinc-200 dark:border-zinc-800">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-8 text-sm text-zinc-500 sm:px-6">
           <Logo />
           <p>© {new Date().getFullYear()} AgentOps. AI agent observability for teams who ship.</p>
-          <div className="flex gap-5"><Link href="/login" className="hover:text-zinc-900 dark:hover:text-white">Log in</Link><Link href="/signup" className="hover:text-zinc-900 dark:hover:text-white">Get started</Link><a href="#features" className="hover:text-zinc-900 dark:hover:text-white">Features</a></div>
+          <div className="flex flex-wrap gap-5"><Link href="/login" className="hover:text-zinc-900 dark:hover:text-white">Log in</Link><Link href="/signup" className="hover:text-zinc-900 dark:hover:text-white">Get started</Link><a href="#features" className="hover:text-zinc-900 dark:hover:text-white">Features</a><a href="#faq" className="hover:text-zinc-900 dark:hover:text-white">FAQ</a><Link href="/privacy" className="hover:text-zinc-900 dark:hover:text-white">Privacy</Link><Link href="/terms" className="hover:text-zinc-900 dark:hover:text-white">Terms</Link></div>
         </div>
       </footer>
     </div>
