@@ -145,10 +145,11 @@ Without Supabase configured everything still runs end-to-end on SQLite + local a
 ## Tests
 
 ```bash
-cd backend && python -m pytest tests/ -q   # 67 tests: journey, auth, cross-user isolation,
+cd backend && python -m pytest tests/ -q   # 82 tests: journey, auth, cross-user isolation,
                                            # API-key lifecycle, ingestion, rate limiting, SDKs,
                                            # Phase 2 tracing/analytics/alerts, Phase 3 OTLP,
-                                           # Phase 4 orgs/limits/Stripe webhooks/retention
+                                           # Phase 4 orgs/limits/Stripe webhooks/retention,
+                                           # Phase 5 anomalies/insights/health/cost/AI-redaction
 cd sdk-js && npm install && npm test       # 9 JS SDK unit tests (node:test, fake transport)
 ```
 
@@ -181,3 +182,16 @@ Runnable samples: `examples/sample_agent.py`, `examples/node_sample.mjs`, `examp
 - **Plans & usage limits**: Free/Pro/Team with configurable limits (`PLANS_JSON`). Usage (executions, traces, spans, reported tokens, ingestion bytes, API requests) is calculated from stored telemetry per billing period. At a limit, new trace creation returns `402 usage_limit_exceeded` (started traces still complete; `warn` policy accepts + reports). See **Billing & Usage** in the dashboard.
 - **Stripe billing**: checkout sessions, billing portal, and signature-verified, idempotent webhooks that are the *only* thing that changes plan/status. Without Stripe env vars, billing is honestly unconfigured (503 + disabled UI) while limits still enforce. Prices are never hardcoded. Setup: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) Phase 4 notes.
 - **Retention**: `cd backend && python -m scripts.retention --days N` deletes telemetry older than the window (org/billing records untouched).
+
+## Advanced intelligence (Phase 5)
+
+Deterministic, telemetry-grounded intelligence — no LLM required:
+
+- **Anomaly detection** (Insights → Anomalies): failure-rate spikes, duration/token/cost shifts, volume drops, tool-failure jumps, repeated-error concentration, and model-mix changes, each comparing a recent window against an equal-length baseline with minimum-sample guards (default 20 executions per window) and mean+2σ/≥25% thresholds. Findings are deduplicated, dismissible, and carry their measured evidence.
+- **Insights**: plain-language explanations of measured changes (failure trends, latency vs history, dominant tools/models, failed-execution spend) labelled `measured` or `estimate` (list-pricing), with evidence expandable in the UI.
+- **Agent health score** (0–100): documented weighted factors (success rate 40, latency/token/cost trends 20 each) renormalized over measurable ones; below 10 executions the agent shows "Insufficient data" with no score. Snapshots record history.
+- **Cost Intelligence**: total/per-agent/per-model/per-LLM-operation estimated costs, expensive traces & spans, daily cost series, and recommendations whose savings are shown only when defensible (failed spend = labelled upper bound; model-swap estimates assume identical token counts and demand your own quality evaluation). Unpriced models stay "Unavailable".
+- **Performance intelligence & trends**: slowest/repeated-slow operations, failure hotspots, LLM latency by model, and equal-window historical comparisons (24h/7d/30d/custom) that disclose when a comparison lacks enough baseline data.
+- **Optional AI explanations**: set `AI_PROVIDER=openai` + `AI_API_KEY` to enable "Explain with AI" on insights. Only numeric evidence is sent (redacted, no raw inputs/outputs), clearly labelled, and the platform is fully functional without it.
+
+Evaluation runs lazily on dashboard reads, via `POST /api/v1/intelligence/evaluate`, or on a schedule (`INTELLIGENCE_EVALUATION_INTERVAL_SECONDS`). Methodology, thresholds, and limitations: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) Phase 5 notes.

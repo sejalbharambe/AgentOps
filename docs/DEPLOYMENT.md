@@ -139,3 +139,31 @@ Every user gets a personal organization at signup (existing users are backfilled
 - `ingest_bytes` for executions created before Phase 4 is 0 (no history retained).
 - Billing period = calendar month until Stripe webhooks set explicit period dates.
 - No proration engine: plan changes take effect at the next verified webhook; use the Stripe portal for mid-cycle changes (Stripe handles proration there).
+
+---
+
+## Phase 5 notes (intelligence: anomalies, insights, health, cost/performance intelligence)
+
+### Migration 005 (additive)
+Run `supabase/migrations/005_phase5.sql` after 001–004. It creates only three new tables — `anomalies`, `insights`, `health_snapshots` — with project-isolated RLS policies (`owns_project()`). No existing tables are changed; rollback = redeploy prior code (tables go unused).
+
+### How evaluation runs
+- **Lazily** when you open Insights/Anomalies/agent Health (same pattern as inactivity alerts), **manually** via `POST /api/v1/intelligence/evaluate` (optional `{agent_id}`), or **in the background** when `INTELLIGENCE_EVALUATION_INTERVAL_SECONDS > 0`.
+- Findings are **deduplicated** by a key of agent + detector/category + observation-window date: re-evaluating never duplicates an open finding, and a dismissed finding stays dismissed for its window. Health snapshots are throttled to at most one per agent per hour.
+
+### Detection methodology (deterministic — no LLM involved)
+Each detector compares a recent window (`ANOMALY_CURRENT_DAYS`, default 7d) with an **equal-length preceding baseline** and requires `ANOMALY_MIN_SAMPLES` (default 20) executions in both. Metric detectors (duration/tokens/cost) additionally require mean + 2σ **and** ≥25% relative change, so noise doesn't fire. Detectors: failure-rate spike (≥15pp and ≥1.5×), duration/tokens/cost shifts, volume drop (≥40%), tool-failure rate jump, repeated-error concentration (same normalized error ≥5 times and ≥40% of failures), model-mix shift. Severity is assigned from the measured size of the deviation. Agents under the sample thresholds are listed as *insufficient data*, never flagged speculatively.
+
+**Health score (0–100)** = weighted mean of measurable factors, renormalized: success rate (40, core — required), latency trend (20), token trend (20), cost trend (20; trends compare the last `HEALTH_WINDOW_DAYS` with the previous equal window; 100 = no increase, decreasing linearly with relative increase). Below `HEALTH_MIN_EXECUTIONS` (default 10) the status is `insufficient_data` with **no score**. Every factor's measured values and weight are returned/displayed.
+
+**Cost intelligence** uses only stored `estimated_cost` (list pricing via `PRICING_JSON`). Unpriced models are counted under `unpriced_executions` and excluded from cost totals — never estimated. Savings figures appear only when defensible: failed-execution spend is labelled an *upper bound*, and model-swap figures assume identical token counts and explicitly require your own quality evaluation (AgentOps never claims a cheaper model preserves quality).
+
+### Optional AI explanations
+Set `AI_PROVIDER=openai`, `AI_API_KEY`, optionally `AI_MODEL`/`AI_BASE_URL`. The "Explain with AI" button then sends **only the finding's numeric evidence** (whitelisted keys; error text, inputs, and outputs are dropped; remaining strings are secret-redacted). Provider failures return `502 ai_unavailable` and the deterministic insight is unaffected. With no provider configured the button honestly reports unconfigured and everything else works. AI text is display-only: it never modifies telemetry or findings, and is always labelled as AI-generated.
+
+### Known limitations (Phase 5)
+- Baselines are window means/standard deviations over execution-level aggregates; heavy-tailed agents may need a higher `ANOMALY_Z_THRESHOLD`/`ANOMALY_MIN_SAMPLES` to avoid noise (both configurable).
+- Dismissed findings are not re-raised within the same observation window even if conditions worsen (by design — avoids nagging duplicates).
+- Health trend factors need a previous equal window with samples; newer agents score on success rate alone (renormalized, disclosed in the breakdown).
+- Performance grouping uses `(span_type, name)` as reported by your instrumentation; inconsistent span names fragment the analysis.
+- AI explanations depend on the configured provider's accuracy; they are never presented as verified facts.

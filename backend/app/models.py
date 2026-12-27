@@ -245,6 +245,68 @@ class ApiRequestCounter(Base):
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
 
+# ---------------- Phase 5: intelligence ----------------
+class AnomalyRecord(Base):
+    """A statistical anomaly finding for one agent (recent window vs baseline).
+    dedupe_key is unique among open records per agent+detector+window so
+    re-evaluation never duplicates an already-open finding."""
+    __tablename__ = "anomalies"
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True, index=True)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True)
+    detector = Column(String, nullable=False, index=True)  # failure_rate|duration|tokens|cost|volume_drop|tool_failures|repeated_errors|model_shift
+    severity = Column(String, nullable=False, default="medium", index=True)  # low|medium|high
+    title = Column(String, nullable=False)
+    explanation = Column(Text, nullable=False, default="")
+    metrics_json = Column(Text, nullable=True)  # observed vs baseline numbers grounding the finding
+    window_start = Column(DateTime(timezone=True), nullable=False, index=True)
+    window_end = Column(DateTime(timezone=True), nullable=False)
+    baseline_start = Column(DateTime(timezone=True), nullable=True)
+    baseline_end = Column(DateTime(timezone=True), nullable=True)
+    dedupe_key = Column(String, unique=True, nullable=False, index=True)
+    status = Column(String, nullable=False, default="open", index=True)  # open|dismissed|resolved
+    detected_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+    dismissed_at = Column(DateTime(timezone=True), nullable=True)
+    dismissed_by = Column(String, ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
+
+class InsightRecord(Base):
+    """Deterministic insight generated from stored telemetry. evidence_json
+    carries the measured supporting numbers; kind labels facts vs estimates."""
+    __tablename__ = "insights"
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True, index=True)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True)
+    category = Column(String, nullable=False, index=True)  # failures|latency|cost|tokens|tools|models|volume
+    severity = Column(String, nullable=False, default="medium", index=True)
+    kind = Column(String, nullable=False, default="measured")  # measured|estimate|recommendation
+    title = Column(String, nullable=False)
+    summary = Column(Text, nullable=False, default="")
+    recommendation = Column(Text, nullable=True)
+    evidence_json = Column(Text, nullable=True)
+    dedupe_key = Column(String, unique=True, nullable=False, index=True)
+    status = Column(String, nullable=False, default="open", index=True)  # open|dismissed
+    generated_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+    dismissed_at = Column(DateTime(timezone=True), nullable=True)
+    dismissed_by = Column(String, ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
+
+class HealthSnapshot(Base):
+    """Point-in-time agent health score with its full factor breakdown.
+    score is NULL when status='insufficient_data' (never fabricated)."""
+    __tablename__ = "health_snapshots"
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True)
+    score = Column(Float, nullable=True)
+    status = Column(String, nullable=False, default="insufficient_data", index=True)  # scored|insufficient_data
+    breakdown_json = Column(Text, nullable=True)
+    sample_size = Column(Integer, nullable=False, default=0)
+    window_start = Column(DateTime(timezone=True), nullable=False)
+    window_end = Column(DateTime(timezone=True), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+
 class NotificationPreference(Base):
     __tablename__ = "notification_preferences"
     id = Column(String, primary_key=True, default=uid)

@@ -53,3 +53,21 @@ services:
         sync: false  # optional full URL override for billing-portal return
       - key: DATA_RETENTION_DAYS
         value: "0"  # 0 = retention disabled; when >0 run backend/scripts/retention.py on a schedule
+      - key: ANOMALY_CURRENT_DAYS
+        value: "7"  # recent observation window compared against an equal-length baseline
+      - key: ANOMALY_BASELINE_DAYS
+        value: "7"
+      - key: ANOMALY_MIN_SAMPLES
+        value: "20"  # executions required in BOTH windows before a detector can fire
+      - key: ANOMALY_MIN_METRIC_SAMPLES
+        value: "10"
+      - key: HEALTH_MIN_EXECUTIONS
+        value: "10"  # below this, agent health is "insufficient_data" (no score)
+      - key: INTELLIGENCE_EVALUATION_INTERVAL_SECONDS
+        value: "0"  # >0 enables scheduled background anomaly/insight/health evaluation
+      - key: AI_PROVIDER
+        sync: false  # optional: "openai" enables AI explanations (numeric evidence only); empty = deterministic only
+      - key: AI_API_KEY
+        sync: false  # optional provider key; never commit it
+      - key: AI_MODEL
+        sync: false  # optional, defaults to gpt-4o-mini

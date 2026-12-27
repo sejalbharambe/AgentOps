@@ -25,6 +25,7 @@ from .models import (
     Trace, Span, AlertRule, Alert, NotificationPreference,
     Organization, OrganizationMember, OrganizationInvitation, Subscription,
     StripeEvent, ApiRequestCounter,
+    AnomalyRecord, InsightRecord, HealthSnapshot,
 )
 from .security import (
     hash_password, verify_password, create_user_token, verify_user_token,
@@ -2331,3 +2332,283 @@ def overview(project_id: Optional[str] = None, days: int = Query(14, ge=1, le=90
             "recent_alerts": [alert_out(db, al) for al in recent_alerts],
             "project_count": len(pids), "agent_count": len(agents), "days": days,
             "period": {"from": iso(start), "to": iso(end), "days": days}}
+
+# ---------- Phase 5: advanced intelligence ----------
+from .intelligence import compute_health as _p5_compute_health
+from .intel_analytics import (evaluate_agent as _p5_evaluate_agent, cost_intelligence as _p5_cost,
+                              performance_intelligence as _p5_perf, trends as _p5_trends)
+from .ai_explain import ai_configured as _p5_ai_configured, build_explanation_payload as _p5_payload, \
+    explain_finding as _p5_explain, AIUnavailable as _P5AIUnavailable
+from .config import INTELLIGENCE_EVALUATION_INTERVAL_SECONDS as _P5_INTERVAL, AI_PROVIDER as _P5_AI_PROVIDER, \
+    AI_MODEL as _P5_AI_MODEL, HEALTH_WINDOW_DAYS as _P5_HEALTH_DAYS, HEALTH_MIN_EXECUTIONS as _P5_HEALTH_MIN
+
+def _p5_agents(db, pids):
+    if not pids: return []
+    return db.query(Agent).filter(Agent.project_id.in_(pids)).all()
+
+def _p5_lazy_evaluate(db, user, agent_id=None):
+    """Evaluate accessible agents before findings reads (same lazy pattern as
+    inactivity alerts). Dedupe keys + snapshot throttling keep this cheap."""
+    try:
+        if agent_id:
+            agents = [_owned_agent(db, user, agent_id)]
+        else:
+            agents = _p5_agents(db, user_project_ids(db, user))
+        for a in agents:
+            _p5_evaluate_agent(db, a)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+def _p5_agent_name(db, agent_id):
+    if not agent_id: return None
+    a = db.query(Agent).filter(Agent.id == agent_id).first()
+    return a.name if a else None
+
+def _p5_anomaly_out(db, a: AnomalyRecord):
+    return {"id": a.id, "project_id": a.project_id, "agent_id": a.agent_id,
+            "agent_name": _p5_agent_name(db, a.agent_id), "organization_id": a.organization_id,
+            "detector": a.detector, "severity": a.severity, "title": a.title,
+            "explanation": a.explanation,
+            "metrics": json.loads(a.metrics_json) if a.metrics_json else {},
+            "window": {"start": iso(a.window_start), "end": iso(a.window_end),
+                       "baseline_start": iso(a.baseline_start), "baseline_end": iso(a.baseline_end)},
+            "status": a.status, "detected_at": iso(a.detected_at), "dismissed_at": iso(a.dismissed_at)}
+
+def _p5_insight_out(db, ins: InsightRecord):
+    return {"id": ins.id, "project_id": ins.project_id, "agent_id": ins.agent_id,
+            "agent_name": _p5_agent_name(db, ins.agent_id), "organization_id": ins.organization_id,
+            "category": ins.category, "severity": ins.severity, "kind": ins.kind,
+            "title": ins.title, "summary": ins.summary, "recommendation": ins.recommendation,
+            "evidence": json.loads(ins.evidence_json) if ins.evidence_json else {},
+            "status": ins.status, "generated_at": iso(ins.generated_at), "dismissed_at": iso(ins.dismissed_at)}
+
+class _P5EvaluateIn(BaseModel):
+    agent_id: Optional[str] = None
+
+@app.post("/api/v1/intelligence/evaluate")
+def p5_evaluate(body: _P5EvaluateIn, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Run anomaly detectors, insight generation, and health scoring now for
+    the caller's agents (or a single agent). Findings are deduped; nothing
+    is duplicated on re-evaluation."""
+    if body.agent_id:
+        agents = [_owned_agent(db, user, body.agent_id)]
+    else:
+        agents = _p5_agents(db, user_project_ids(db, user))
+    results = [_p5_evaluate_agent(db, a) for a in agents]
+    db.commit()
+    return {"agents_evaluated": len(results), "results": results,
+            "note": "Detectors compare the recent window against an equal-length baseline and skip agents without enough samples; skipped detectors are listed per agent."}
+
+@app.get("/api/v1/anomalies")
+def p5_list_anomalies(agent_id: Optional[str] = None, severity: Optional[str] = None, detector: Optional[str] = None,
+                      status: Optional[str] = "open", project_id: Optional[str] = None,
+                      limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+                      user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    _p5_lazy_evaluate(db, user, agent_id if agent_id else None)
+    if project_id:
+        require_project(db, user, project_id); pids = [project_id]
+    elif agent_id:
+        pids = [_owned_agent(db, user, agent_id).project_id]
+    else:
+        pids = user_project_ids(db, user)
+    q = db.query(AnomalyRecord).filter(AnomalyRecord.project_id.in_(pids))
+    if agent_id: q = q.filter(AnomalyRecord.agent_id == agent_id)
+    if severity: q = q.filter(AnomalyRecord.severity == severity)
+    if detector: q = q.filter(AnomalyRecord.detector == detector)
+    if status and status != "all": q = q.filter(AnomalyRecord.status == status)
+    total = q.count()
+    rows = q.order_by(desc(AnomalyRecord.detected_at)).offset(offset).limit(limit).all()
+    return {"items": [_p5_anomaly_out(db, a) for a in rows], "total": total, "limit": limit, "offset": offset}
+
+@app.get("/api/v1/anomalies/{anomaly_id}")
+def p5_get_anomaly(anomaly_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    a = db.query(AnomalyRecord).filter(AnomalyRecord.id == anomaly_id).first()
+    if not a or a.project_id not in user_project_ids(db, user): raise HTTPException(404, "Anomaly not found.")
+    return _p5_anomaly_out(db, a)
+
+@app.post("/api/v1/anomalies/{anomaly_id}/dismiss")
+def p5_dismiss_anomaly(anomaly_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    a = db.query(AnomalyRecord).filter(AnomalyRecord.id == anomaly_id).first()
+    if not a or a.project_id not in user_project_ids(db, user): raise HTTPException(404, "Anomaly not found.")
+    a.status = "dismissed"; a.dismissed_at = datetime.now(timezone.utc); a.dismissed_by = user.id
+    db.commit(); db.refresh(a)
+    return _p5_anomaly_out(db, a)
+
+@app.get("/api/v1/insights")
+def p5_list_insights(agent_id: Optional[str] = None, category: Optional[str] = None, severity: Optional[str] = None,
+                     status: Optional[str] = "open", project_id: Optional[str] = None,
+                     limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+                     user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    _p5_lazy_evaluate(db, user, agent_id if agent_id else None)
+    if project_id:
+        require_project(db, user, project_id); pids = [project_id]
+    elif agent_id:
+        pids = [_owned_agent(db, user, agent_id).project_id]
+    else:
+        pids = user_project_ids(db, user)
+    q = db.query(InsightRecord).filter(InsightRecord.project_id.in_(pids))
+    if agent_id: q = q.filter(InsightRecord.agent_id == agent_id)
+    if category: q = q.filter(InsightRecord.category == category)
+    if severity: q = q.filter(InsightRecord.severity == severity)
+    if status and status != "all": q = q.filter(InsightRecord.status == status)
+    total = q.count()
+    rows = q.order_by(desc(InsightRecord.generated_at)).offset(offset).limit(limit).all()
+    return {"items": [_p5_insight_out(db, i) for i in rows], "total": total, "limit": limit, "offset": offset}
+
+@app.get("/api/v1/insights/{insight_id}")
+def p5_get_insight(insight_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    ins = db.query(InsightRecord).filter(InsightRecord.id == insight_id).first()
+    if not ins or ins.project_id not in user_project_ids(db, user): raise HTTPException(404, "Insight not found.")
+    return _p5_insight_out(db, ins)
+
+@app.post("/api/v1/insights/{insight_id}/dismiss")
+def p5_dismiss_insight(insight_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    ins = db.query(InsightRecord).filter(InsightRecord.id == insight_id).first()
+    if not ins or ins.project_id not in user_project_ids(db, user): raise HTTPException(404, "Insight not found.")
+    ins.status = "dismissed"; ins.dismissed_at = datetime.now(timezone.utc); ins.dismissed_by = user.id
+    db.commit(); db.refresh(ins)
+    return _p5_insight_out(db, ins)
+
+@app.post("/api/v1/insights/{insight_id}/explain")
+def p5_explain_insight(insight_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Optional AI explanation. Only numeric evidence summaries are sent to
+    the configured provider (never raw inputs/outputs); the deterministic
+    finding itself is unchanged by this call."""
+    ins = db.query(InsightRecord).filter(InsightRecord.id == insight_id).first()
+    if not ins or ins.project_id not in user_project_ids(db, user): raise HTTPException(404, "Insight not found.")
+    if not _p5_ai_configured():
+        raise HTTPException(503, {"code": "ai_not_configured",
+                                  "message": "AI explanations are not configured on this instance (set AI_PROVIDER=openai and AI_API_KEY). Deterministic insights remain fully available."})
+    payload = _p5_payload(title=ins.title, summary=ins.summary, severity=ins.severity, kind=ins.kind,
+                          category=ins.category, evidence=json.loads(ins.evidence_json or "{}"),
+                          agent_name=_p5_agent_name(db, ins.agent_id))
+    try:
+        text = _p5_explain(payload)
+    except _P5AIUnavailable as e:
+        raise HTTPException(502, {"code": "ai_unavailable", "message": f"AI provider unavailable: {e} The deterministic insight is unaffected."})
+    return {"insight_id": ins.id, "explanation": text, "generated_by": "ai",
+            "provider": _P5_AI_PROVIDER, "model": _P5_AI_MODEL,
+            "disclaimer": "AI-generated explanation of the measured evidence — verify against the numbers shown; it is not a verified fact."}
+
+def _p5_health_live(db, agent):
+    now = datetime.now(timezone.utc)
+    h_start = now - timedelta(days=_P5_HEALTH_DAYS)
+    h_base = h_start - timedelta(days=_P5_HEALTH_DAYS)
+    cur = db.query(Execution).filter(Execution.agent_id == agent.id, Execution.started_at >= h_start, Execution.started_at < now).all()
+    base = db.query(Execution).filter(Execution.agent_id == agent.id, Execution.started_at >= h_base, Execution.started_at < h_start).all()
+    h = _p5_compute_health(cur, base, _P5_HEALTH_MIN)
+    return h, h_start, now
+
+@app.get("/api/v1/agents/{agent_id}/health")
+def p5_agent_health(agent_id: str, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    a = _owned_agent(db, user, agent_id)
+    _p5_lazy_evaluate(db, user, agent_id)
+    h, h_start, now = _p5_health_live(db, a)
+    snaps = (db.query(HealthSnapshot).filter(HealthSnapshot.agent_id == a.id)
+             .order_by(desc(HealthSnapshot.created_at)).limit(30).all())
+    return {"agent": agent_out(db, a),
+            "health": {"status": h["status"], "score": h["score"], "sample_size": h["sample_size"],
+                       "window": {"from": iso(h_start), "to": iso(now)},
+                       "factors": h["factors"], "method": h["method"]},
+            "snapshots": [{"id": s.id, "score": s.score, "status": s.status, "sample_size": s.sample_size,
+                           "created_at": iso(s.created_at)} for s in reversed(snaps)],
+            "note": "Score is a deterministic weighted mean of measurable factors (see method). With insufficient telemetry the status is insufficient_data and no score is shown."}
+
+@app.get("/api/v1/analytics/health")
+def p5_health_overview(project_id: Optional[str] = None, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    if project_id:
+        require_project(db, user, project_id); pids = [project_id]
+    else:
+        pids = user_project_ids(db, user)
+    items = []
+    for a in _p5_agents(db, pids):
+        h, _, _ = _p5_health_live(db, a)
+        items.append({"agent_id": a.id, "agent_name": a.name, "project_id": a.project_id,
+                      "status": h["status"], "score": h["score"], "sample_size": h["sample_size"]})
+    items.sort(key=lambda x: (x["score"] is None, x["score"] if x["score"] is not None else 0))
+    scored = [i for i in items if i["score"] is not None]
+    return {"agents": items, "scored_count": len(scored), "insufficient_data_count": len(items) - len(scored),
+            "average_score": round(sum(i["score"] for i in scored) / len(scored), 1) if scored else None,
+            "note": "Agents with insufficient telemetry are listed as insufficient_data (score null) rather than penalised with an invented score."}
+
+def _p5_scope(db, user, project_id, agent_id):
+    if agent_id:
+        a = _owned_agent(db, user, agent_id)
+        return [a.project_id], a
+    if project_id:
+        require_project(db, user, project_id)
+        return [project_id], None
+    return user_project_ids(db, user), None
+
+@app.get("/api/v1/analytics/cost-intelligence")
+def p5_cost_intelligence(agent_id: Optional[str] = None, project_id: Optional[str] = None,
+                         days: int = Query(30, ge=1, le=90), date_from: Optional[str] = None, date_to: Optional[str] = None,
+                         user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    pids, agent = _p5_scope(db, user, project_id, agent_id)
+    start, end = _range_from_days(days, date_from, date_to)
+    return _p5_cost(db, pids, agent_id=agent.id if agent else None, start=start, end=end)
+
+@app.get("/api/v1/analytics/performance-intelligence")
+def p5_perf_intelligence(agent_id: Optional[str] = None, project_id: Optional[str] = None,
+                         days: int = Query(30, ge=1, le=90), date_from: Optional[str] = None, date_to: Optional[str] = None,
+                         user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    pids, agent = _p5_scope(db, user, project_id, agent_id)
+    start, end = _range_from_days(days, date_from, date_to)
+    return _p5_perf(db, pids, agent_id=agent.id if agent else None, start=start, end=end)
+
+@app.get("/api/v1/analytics/trends")
+def p5_trends(range_: str = Query("7d", alias="range"), agent_id: Optional[str] = None, project_id: Optional[str] = None,
+              date_from: Optional[str] = None, date_to: Optional[str] = None,
+              user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
+    pids, agent = _p5_scope(db, user, project_id, agent_id)
+    if range_ == "24h":
+        start, end = _range_from_days(1, date_from, date_to)
+    elif range_ == "7d":
+        start, end = _range_from_days(7, date_from, date_to)
+    elif range_ == "30d":
+        start, end = _range_from_days(30, date_from, date_to)
+    elif range_ == "custom":
+        if not date_from or not date_to:
+            raise HTTPException(422, "Custom ranges require both date_from and date_to.")
+        start, end = _range_from_days(7, date_from, date_to)
+    else:
+        raise HTTPException(422, "range must be one of 24h, 7d, 30d, custom.")
+    if end <= start:
+        raise HTTPException(422, "date_to must be after date_from.")
+    result = _p5_trends(db, pids, agent_id=agent.id if agent else None, start=start, end=end)
+    # Health score trend from stored snapshots in the window.
+    sq = db.query(HealthSnapshot).filter(HealthSnapshot.project_id.in_(pids),
+                                         HealthSnapshot.created_at >= start, HealthSnapshot.created_at <= end)
+    if agent: sq = sq.filter(HealthSnapshot.agent_id == agent.id)
+    snaps = sq.order_by(HealthSnapshot.created_at).all()
+    result["health_trend"] = [{"created_at": iso(s.created_at), "score": s.score, "status": s.status,
+                               "agent_id": s.agent_id} for s in snaps]
+    if not snaps:
+        result["health_trend_note"] = "No health snapshots in this window yet — snapshots are recorded during intelligence evaluation."
+    # Anomaly history in the window.
+    aq = db.query(AnomalyRecord).filter(AnomalyRecord.project_id.in_(pids),
+                                        AnomalyRecord.detected_at >= start, AnomalyRecord.detected_at <= end)
+    if agent: aq = aq.filter(AnomalyRecord.agent_id == agent.id)
+    result["anomaly_history"] = [{"id": a.id, "detector": a.detector, "severity": a.severity, "title": a.title,
+                                  "status": a.status, "detected_at": iso(a.detected_at)} for a in aq.order_by(AnomalyRecord.detected_at).all()]
+    result["range"] = range_
+    return result
+
+if _P5_INTERVAL and _P5_INTERVAL > 0:
+    import threading as _p5_threading
+    def _p5_loop():
+        while True:
+            time.sleep(_P5_INTERVAL)
+            _db = SessionLocal()
+            try:
+                for _a in _db.query(Agent).all():
+                    try: _p5_evaluate_agent(_db, _a)
+                    except Exception: _db.rollback()
+                _db.commit()
+            except Exception:
+                _db.rollback()
+            finally:
+                _db.close()
+    _p5_threading.Thread(target=_p5_loop, daemon=True, name="agentops-intelligence-evaluator").start()
+    log.info("background intelligence evaluation every %ss", _P5_INTERVAL)

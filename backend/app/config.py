@@ -113,6 +113,31 @@ def stripe_price_for(plan: str) -> str:
 # (or POST nothing — there is intentionally no public admin HTTP endpoint).
 DATA_RETENTION_DAYS = int(os.getenv("DATA_RETENTION_DAYS", "0"))
 
+# ---------- Phase 5: intelligence (anomalies, insights, health) ----------
+# Detectors compare a recent window against an equal-length immediately
+# preceding baseline window. Minimum sample sizes keep low-volume agents
+# from producing statistically meaningless "anomalies".
+ANOMALY_CURRENT_DAYS = int(os.getenv("ANOMALY_CURRENT_DAYS", "7"))
+ANOMALY_BASELINE_DAYS = int(os.getenv("ANOMALY_BASELINE_DAYS", "7"))
+ANOMALY_MIN_SAMPLES = int(os.getenv("ANOMALY_MIN_SAMPLES", "20"))
+ANOMALY_MIN_METRIC_SAMPLES = int(os.getenv("ANOMALY_MIN_METRIC_SAMPLES", "10"))
+ANOMALY_RELATIVE_THRESHOLD = float(os.getenv("ANOMALY_RELATIVE_THRESHOLD", "0.25"))
+ANOMALY_Z_THRESHOLD = float(os.getenv("ANOMALY_Z_THRESHOLD", "2.0"))
+HEALTH_MIN_EXECUTIONS = int(os.getenv("HEALTH_MIN_EXECUTIONS", "10"))
+HEALTH_WINDOW_DAYS = int(os.getenv("HEALTH_WINDOW_DAYS", "30"))
+INTELLIGENCE_EVALUATION_INTERVAL_SECONDS = int(os.getenv("INTELLIGENCE_EVALUATION_INTERVAL_SECONDS", "0"))
+
+# Optional AI explanation layer (Phase 5 §8). Unset = deterministic mode only;
+# nothing is sent anywhere. When provider=openai, only numeric evidence
+# summaries (never raw inputs/outputs) are sent, after secret redaction.
+AI_PROVIDER = os.getenv("AI_PROVIDER", "").strip().lower()  # "" | "openai"
+AI_API_KEY = os.getenv("AI_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
+AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+
+def ai_configured() -> bool:
+    return AI_PROVIDER == "openai" and bool(AI_API_KEY)
+
 
 def _env_bool(name: str, default: bool) -> bool:
     v = os.getenv(name)
