@@ -1,0 +1,300 @@
+/*
+ * Day/Night toggle styles — reused from
+ * https://github.com/HamzehGhoreyshi/interactive-day-night-toggle (style.css @ c47d84e)
+ * MIT License — Copyright (c) 2026 Hamzeh
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Adaptations for AgentOps (visual values/timing/springs unchanged):
+ * - All selectors/tokens/keyframes namespaced under .ao-daynight (original used
+ *   :root tokens, generic class names, and a global `*` reduced-motion reset).
+ * - --size set to navbar scale via the original sizing token (64px / 48px mobile).
+ * - Cloud drift -7px (530px demo) expressed proportionally as -1.32cqw.
+ * - Demo page scaffolding omitted (full-screen stage, credits footer, page
+ *   gradient overlay, .sr-only rule — Tailwind's sr-only is used instead).
+ */
+.ao-daynight, .ao-daynight *, .ao-daynight *::before, .ao-daynight *::after { box-sizing: border-box; }
+
+/* Tokens (originally :root; scoped to the toggle, page-gradient tokens omitted) */
+.ao-daynight {
+  /* Page */
+  --bezel-night: #2c2e37;
+
+  --bezel-day: #f6f6f6;
+
+  /* Sky base = the outermost band. Bands closer to the knob are lighter. */
+  --sky-day: #3a77b6;
+  --sky-night: #1c1e27;
+
+  /* Sun + moon */
+  --sun: #f3c22f;
+  --moon-hi: #e4e5e8;
+  --moon-lo: #a9abb2;
+  --crater: #8e96ac;
+
+  /* Clouds: back → middle → front */
+  --cloud-1: #a9c8e7;
+  --cloud-2: #d2e4f5;
+  --cloud-3: #f1f7fc;
+
+  --star: #ffffff;
+
+  /* Physical springs (damped-spring formula sampled into CSS linear()) */
+  --spring-soft: linear(0, 0.0454, 0.1554, 0.2976, 0.4484, 0.592, 0.7189, 0.8242, 0.9067, 0.9677, 1.0096, 1.0358, 1.0495, 1.0542, 1.0526, 1.0471, 1.0396, 1.0314, 1.0235, 1.0164, 1.0105, 1.0058, 1.0023, 0.9998, 0.9983, 0.9974, 0.9971, 0.9971, 0.9974, 0.9978, 0.9982, 0.9986, 0.999, 0.9994, 0.9996, 0.9998, 1, 1.0001, 1.0001, 1.0002, 1);
+  --spring-bouncy: linear(0, 0.0563, 0.1961, 0.3793, 0.5734, 0.7545, 0.9073, 1.024, 1.1031, 1.1475, 1.1628, 1.1562, 1.135, 1.1058, 1.0742, 1.0441, 1.0184, 0.9985, 0.9847, 0.9767, 0.9736, 0.9742, 0.9774, 0.982, 0.9872, 0.9921, 0.9964, 0.9998, 1.0022, 1.0037, 1.0043, 1.0043, 1.0038, 1.0031, 1.0022, 1.0014, 1.0007, 1.0001, 0.9997, 0.9994, 1);
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --ease-in: cubic-bezier(.55, 0, .75, .2);
+}
+
+/* ---------- Toggle ---------- */
+/* The button is only the size container + focus target. Everything visual lives in .pill,
+   so cqw units (1cqw = 1% of the button width) resolve against the button. */
+.ao-daynight {
+  --size: 64px; /* AgentOps navbar adaptation: original demo value 530px */                     /* ← change this one value to resize the whole toggle */
+  position: relative;
+  width: min(var(--size), 80vw);
+  aspect-ratio: 530 / 243;
+  container-type: inline-size;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  cursor: pointer;
+  outline: none;
+  transition: transform 350ms var(--spring-soft);
+}
+.ao-daynight:hover  { transform: translateY(-2px); }
+.ao-daynight:active { transform: scale(.975); transition-duration: 120ms; }
+.ao-daynight:focus-visible { outline: 3px solid #4c8af5; outline-offset: calc(min(var(--size), 80vw) * .035); }
+
+.ao-daynight .pill {
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--sky-day);
+  /* Raised bezel ring around a recessed slot */
+  box-shadow:
+    0 0 0 2.2cqw var(--bezel-day),
+    0 0 0 2.5cqw rgba(0, 0, 0, .05),
+    0 -.8cqw 2cqw 2cqw rgba(255, 255, 255, .9),
+    0 1.6cqw 3.5cqw 2cqw rgba(0, 0, 0, .14);
+  transition: box-shadow 900ms var(--ease-out);
+}
+.ao-daynight.is-night .pill {
+  box-shadow:
+    0 0 0 2.2cqw var(--bezel-night),
+    0 0 0 2.5cqw rgba(0, 0, 0, .35),
+    0 -.8cqw 2cqw 2cqw rgba(255, 255, 255, .04),
+    0 1.6cqw 3.5cqw 2cqw rgba(0, 0, 0, .45);
+}
+
+/* Inner shadow on top of every layer: makes the slot look pressed into the bezel */
+.ao-daynight .pill::after {
+  content: "";
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 1.6cqw 2.4cqw rgba(0, 0, 0, .32),
+    inset 0 .3cqw .5cqw rgba(0, 0, 0, .25),
+    inset 0 -.6cqw 1.2cqw rgba(255, 255, 255, .25);
+  pointer-events: none;
+  z-index: 10;
+}
+
+.ao-daynight .layer { position: absolute; inset: 0; display: block; pointer-events: none; }
+
+.ao-daynight .sky-night {
+  background: var(--sky-night);
+  opacity: 0;
+  transition: opacity 700ms var(--ease-out);
+}
+.ao-daynight.is-night .sky-night { opacity: 1; }
+
+/* ---------- Stars ---------- */
+.ao-daynight .stars { width: 100%; height: 100%; }
+.ao-daynight .star {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  transform: translateY(-6px) scale(.2) rotate(-90deg);
+  transition: transform 450ms var(--ease-in), opacity 300ms var(--ease-in);
+  transition-delay: calc(var(--i) * 15ms);
+}
+.ao-daynight.is-night .star {
+  opacity: 1;
+  transform: none;
+  transition: transform 1000ms var(--spring-bouncy), opacity 500ms var(--ease-out);
+  transition-delay: calc(250ms + var(--i) * 45ms);
+}
+.ao-daynight .star > * {
+  fill: var(--star);
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: dnt-twinkle var(--t, 3s) ease-in-out infinite;
+  animation-delay: calc(var(--i) * -0.37s);
+}
+@keyframes dnt-twinkle {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: .3; transform: scale(.55) rotate(45deg); }
+}
+
+.ao-daynight .shooting {
+  position: absolute;
+  left: 8cqw; top: 8cqw;
+  width: 12cqw; height: .4cqw;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.95));
+  opacity: 0;
+  pointer-events: none;
+}
+.ao-daynight.is-night .shooting { animation: dnt-shoot 7s 1.1s linear infinite; }
+@keyframes dnt-shoot {
+  0%   { opacity: 0; transform: rotate(16deg) translateX(-8cqw) scaleX(.3); }
+  2%   { opacity: 1; }
+  9%   { opacity: 0; transform: rotate(16deg) translateX(28cqw) scaleX(1); }
+  100% { opacity: 0; transform: rotate(16deg) translateX(28cqw) scaleX(1); }
+}
+
+/* ---------- Knob (sun / moon) ---------- */
+.ao-daynight .knob-track {
+  position: absolute;
+  top: 4.18cqw; left: 4.18cqw;
+  width: 37.5cqw; height: 37.5cqw;
+  transition: transform 900ms var(--spring-soft);
+  z-index: 2;
+}
+.ao-daynight.is-night .knob-track { transform: translateX(54.14cqw); }
+
+/* Concentric light bands that travel with the knob.
+   Each ring adds 7% white, so the bands step lighter toward the sun/moon. */
+.ao-daynight .halo {
+  position: absolute; inset: 0;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 7cqw  rgba(255, 255, 255, .075),
+    0 0 0 15cqw rgba(255, 255, 255, .075),
+    0 0 0 24cqw rgba(255, 255, 255, .075),
+    0 0 0 34cqw rgba(255, 255, 255, .075);
+  transition: transform 1000ms var(--spring-bouncy);
+}
+/* Rings ripple outward as the knob lands */
+.ao-daynight.is-night .halo { animation: dnt-ripple 1100ms var(--ease-out) 150ms; }
+.ao-daynight.is-day   .halo { animation: dnt-ripple2 1100ms var(--ease-out) 150ms; }
+@keyframes dnt-ripple  { 0% { transform: scale(.75); } 100% { transform: scale(1); } }
+@keyframes dnt-ripple2 { 0% { transform: scale(.75); } 100% { transform: scale(1); } }
+
+.ao-daynight .knob {
+  position: absolute; inset: 0;
+  border-radius: 50%;
+  overflow: hidden;
+  box-shadow:
+    .8cqw 1.4cqw 2.2cqw rgba(0, 0, 0, .35),
+    .2cqw .4cqw .5cqw rgba(0, 0, 0, .2);
+}
+
+.ao-daynight .sun, .ao-daynight .moon { position: absolute; inset: 0; border-radius: 50%; }
+
+.ao-daynight .sun {
+  background: var(--sun);
+  box-shadow:
+    inset 0 0 0 .35cqw rgba(190, 120, 0, .22),
+    inset 0 1cqw 1.2cqw rgba(255, 240, 170, .55),
+    inset -.6cqw -1.4cqw 1.8cqw rgba(210, 130, 0, .35);
+  transition: transform 900ms var(--spring-soft);
+}
+/* Once the moon fully covers it, hide the sun so no yellow edge peeks out */
+.ao-daynight.is-night .sun { transform: rotate(120deg); opacity: 0; transition: transform 900ms var(--spring-soft), opacity 0s 1000ms; }
+
+/* The moon slides across the sun like an eclipse */
+.ao-daynight .moon {
+  background: radial-gradient(circle at 35% 30%, var(--moon-hi) 0%, #c7c9ce 55%, var(--moon-lo) 100%);
+  box-shadow:
+    inset 0 0 0 .35cqw rgba(0, 0, 0, .12),
+    inset 0 1cqw 1.2cqw rgba(255, 255, 255, .5),
+    inset -.6cqw -1.4cqw 1.8cqw rgba(60, 65, 80, .3);
+  transform: translateX(105%) rotate(90deg);
+  transition: transform 700ms var(--ease-in);
+}
+.ao-daynight.is-night .moon {
+  transform: none;
+  transition: transform 1000ms var(--spring-soft) 80ms;
+}
+
+.ao-daynight .crater {
+  position: absolute;
+  border-radius: 50%;
+  background: var(--crater);
+  box-shadow:
+    inset .5cqw .7cqw .9cqw rgba(40, 50, 80, .45),
+    0 .2cqw .2cqw rgba(255, 255, 255, .5);
+}
+.ao-daynight .c1 { left: 42%; top: 15%; width: 17%; height: 17%; }
+.ao-daynight .c2 { left: 20%; top: 52%; width: 34%; height: 34%; }
+.ao-daynight .c3 { left: 64%; top: 52%; width: 25%; height: 25%; }
+
+/* ---------- Clouds (3 layers) ---------- */
+.ao-daynight .cloud {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  overflow: visible;
+}
+.ao-daynight .cloud-1 { z-index: 3; transition: transform 1100ms var(--spring-bouncy) 180ms; }
+.ao-daynight .cloud-2 { z-index: 4; transition: transform 1100ms var(--spring-bouncy) 110ms; }
+.ao-daynight .cloud-3 { z-index: 5; transition: transform 1100ms var(--spring-bouncy) 40ms; }
+
+/* Night: each layer sinks away, front first */
+.ao-daynight.is-night .cloud-3 { transform: translate(6cqw, 50cqw);  transition: transform 600ms var(--ease-in) 0ms; }
+.ao-daynight.is-night .cloud-2 { transform: translate(10cqw, 54cqw); transition: transform 650ms var(--ease-in) 60ms; }
+.ao-daynight.is-night .cloud-1 { transform: translate(14cqw, 60cqw); transition: transform 700ms var(--ease-in) 120ms; }
+
+.ao-daynight .cloud g {
+  transform-box: view-box;
+  animation: dnt-drift 8s ease-in-out infinite;
+}
+.ao-daynight .cloud-1 g { animation-duration: 11s; animation-delay: -4s; }
+.ao-daynight .cloud-2 g { animation-duration: 9s;  animation-delay: -2s; animation-direction: reverse; }
+@keyframes dnt-drift {
+  0%, 100% { transform: translateX(0); }
+  50%      { transform: translateX(-1.32cqw); /* orig -7px @530px demo = -1.32cqw */ }
+}
+
+/* ---------- Reduced motion ---------- */
+/* Original rule scoped from `*` to the toggle subtree so app-wide
+   animations/transitions are unaffected (same declarations). */
+@media (prefers-reduced-motion: reduce) {
+  .ao-daynight, .ao-daynight *, .ao-daynight *::before, .ao-daynight *::after {
+    animation: none !important;
+    transition-duration: 200ms !important;
+    transition-delay: 0ms !important;
+    transition-timing-function: ease !important;
+  }
+}
+
+.ao-daynight.preload, .ao-daynight.preload *, .ao-daynight.preload *::before, .ao-daynight.preload *::after {
+  transition: none !important;
+  animation: none !important;
+}
+
+/* AgentOps header adaptation: shrink via the original --size token so the
+   toggle fits compact header rows on small screens (no layout shift: the
+   button box only changes with viewport width breakpoints). */
+@media (max-width: 640px) {
+  .ao-daynight { --size: 48px; }
+}

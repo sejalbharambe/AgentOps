@@ -43,3 +43,41 @@ The authenticated dashboard is untouched.
 - React 18.3 + Next 14.2 — framer-motion 11 is compatible.
 - CreativeButton.css is namespaced (`.cb*`, `:where()` defaults) — no global leakage; imported only by the component.
 - All animation components are client components used only on the marketing landing page; dashboard routes import none of them.
+
+---
+
+# Day–Night Toggle (interactive-day-night-toggle)
+
+Inspected 2026-12-27 — repository cloned at commit `c47d84e`
+(`github.com/HamzehGhoreyshi/interactive-day-night-toggle`). Plain HTML/CSS/JS,
+**zero dependencies**, no build step. **License: MIT © 2026 Hamzeh** (notice
+preserved in the integrated files; no licensing blocker).
+
+## Original files identified
+
+| File | Role |
+|---|---|
+| `index.html` | The `<button class="toggle" role="switch">` structure: pill, stars SVG (12 star groups, `--i`/`--t` custom props), shooting-star span, knob-track → halo + knob → sun + moon (3 craters), 3 cloud SVG layers, sr-only label. (Credits footer + favicon links are demo-page scaffolding.) |
+| `style.css` | All motion: `:root` tokens (sky/sun/moon/cloud/star colors, `--spring-soft`/`--spring-bouncy` `linear()` spring curves, eases), bezel pill + inner shadow, sun rotate/fade under moon eclipse, knob-track `translateX(54.14cqw)` spring travel, halo light-band ripples, cloud sink/drift, star twinkle keyframes, shooting star, container-query `cqw` sizing from one `--size` token (530×243 shape), hover/active/focus states, `prefers-reduced-motion` fade fallback, `.preload` no-transition first paint. |
+| `script.js` | ~40 lines: flips `is-night`/`is-day` + `aria-checked`/`aria-label` on click, knob squash-and-stretch WAAPI keyframes (800ms, reduced-motion guarded), double-rAF preload removal. Optional demo extras: GitHub star-count fetch and favicon sun/moon swap (README marks the footer/star code optional). |
+| `assets/`, `icons/` | Demo screenshots/GIF and favicon files — not part of the toggle animation; not reused. |
+
+## Integration decision (before adaptation)
+
+- Reuse `style.css` toggle rules with values/timing/springs unchanged, and the
+  `index.html` button markup + `script.js` click logic (state flip, WAAPI
+  squash, preload guard) converted to JSX/TSX in the existing `ThemeToggle`
+  (`frontend/src/components/theme.tsx`), which already runs on both the public
+  landing header and the authenticated dashboard layout. No layout files change.
+- The animation controls AgentOps' existing theme state (unchanged
+  `localStorage["agentops_theme"]` + `documentElement.classList["dark"]` +
+  `prefers-color-scheme` fallback); `is-night`/`is-day` classes mirror that state.
+- Necessary adaptations only: namespace all selectors/tokens/keyframes under
+  `.ao-daynight` (original uses generic class names, `:root` tokens, and a
+  global `*` reduced-motion reset — scoping prevents app-wide side effects);
+  set the original `--size` token to navbar scale (64px desktop / 48px mobile —
+  the README-documented sizing mechanism); convert cloud drift `-7px` (sized
+  for the 530px demo) to proportional `-1.32cqw`; omit demo scaffolding
+  (page stage/credits footer/body gradient overlay, star-count fetch, favicon
+  swap); use Tailwind's `sr-only` for the screen-reader label.
+- Dependencies added: none.
