@@ -3,9 +3,6 @@
 -- personal organization (as owner), their projects move into it, and every
 -- organization gets a Free subscription.
 
-alter table public.projects
-  add column if not exists organization_id uuid references public.organizations(id) on delete cascade;
-
 create table if not exists public.organizations (
   id uuid primary key default gen_random_uuid(),
   name text not null,
@@ -14,6 +11,9 @@ create table if not exists public.organizations (
   updated_at timestamptz not null default now()
 );
 create index if not exists organizations_personal_idx on public.organizations(is_personal);
+
+alter table public.projects
+  add column if not exists organization_id uuid references public.organizations(id) on delete cascade;
 
 create table if not exists public.organization_members (
   id uuid primary key default gen_random_uuid(),
