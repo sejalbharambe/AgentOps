@@ -1,0 +1,73 @@
+services:
+  - type: web
+    name: agentops-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    rootDir: backend
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        sync: false  # Supabase Postgres connection string (secret, backend only)
+      - key: SUPABASE_URL
+        sync: false  # https://<ref>.supabase.co — enables JWKS JWT verification
+      - key: SUPABASE_JWT_SECRET
+        sync: false  # legacy HS256 projects only; leave empty for JWKS projects
+      - key: FRONTEND_ORIGINS
+        sync: false  # explicit https://your-frontend-domain (wildcard refused in production)
+      - key: ALLOW_LOCAL_AUTH
+        value: "false"  # production uses Supabase Auth; see docs/DEPLOYMENT.md
+      - key: REDIS_URL
+        sync: false  # optional: enables distributed rate limiting across instances
+      - key: SENTRY_DSN
+        sync: false  # optional
+      - key: SMTP_HOST
+        sync: false  # optional: enables alert email delivery; without it alerts are in-app only
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_FROM
+        sync: false  # optional From address for alert emails
+      - key: ALERT_EVALUATION_INTERVAL_SECONDS
+        value: "0"  # >0 enables background agent-inactivity alert evaluation
+      - key: PLANS_JSON
+        sync: false  # optional plan-limit overrides, e.g. {"free":{"executions":20000}}
+      - key: USAGE_LIMIT_POLICY
+        value: "block"  # block = 402 on new traces at limit (started traces complete); warn = accept + report
+      - key: USAGE_GRACE_PERCENT
+        value: "0"
+      - key: STRIPE_SECRET_KEY
+        sync: false  # optional: empty = billing unconfigured (checkout disabled, limits still enforced)
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false  # required when a secret key is set (webhook signature verification)
+      - key: STRIPE_PRICE_PRO
+        sync: false  # Stripe Price ID for the Pro plan (prices are never hardcoded in code)
+      - key: STRIPE_PRICE_TEAM
+        sync: false  # Stripe Price ID for the Team plan
+      - key: STRIPE_SUCCESS_URL
+        sync: false  # optional full URL override for post-checkout redirect
+      - key: STRIPE_CANCEL_URL
+        sync: false  # optional full URL override for canceled-checkout redirect
+      - key: STRIPE_PORTAL_RETURN_URL
+        sync: false  # optional full URL override for billing-portal return
+      - key: DATA_RETENTION_DAYS
+        value: "0"  # 0 = retention disabled; when >0 run backend/scripts/retention.py on a schedule
+      - key: ANOMALY_CURRENT_DAYS
+        value: "7"  # recent observation window compared against an equal-length baseline
+      - key: ANOMALY_BASELINE_DAYS
+        value: "7"
+      - key: ANOMALY_MIN_SAMPLES
+        value: "20"  # executions required in BOTH windows before a detector can fire
+      - key: ANOMALY_MIN_METRIC_SAMPLES
+        value: "10"
+      - key: HEALTH_MIN_EXECUTIONS
+        value: "10"  # below this, agent health is "insufficient_data" (no score)
+      - key: INTELLIGENCE_EVALUATION_INTERVAL_SECONDS
+        value: "0"  # >0 enables scheduled background anomaly/insight/health evaluation
+      - key: AI_PROVIDER
+        sync: false  # optional: "openai" enables AI explanations (numeric evidence only); empty = deterministic only
+      - key: AI_API_KEY
+        sync: false  # optional provider key; never commit it
+      - key: AI_MODEL
+        sync: false  # optional, defaults to gpt-4o-mini
