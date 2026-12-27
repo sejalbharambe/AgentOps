@@ -1,0 +1,8 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html { scroll-behavior: smooth; }
+body { @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100; font-feature-settings: "cv11", "ss01"; }
+::selection { @apply bg-zinc-900 text-white dark:bg-white dark:text-zinc-900; }
+pre code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }

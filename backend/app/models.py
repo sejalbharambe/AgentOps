@@ -1,0 +1,183 @@
+import uuid
+from datetime import datetime, timezone
+from sqlalchemy import Column, String, Text, Integer, Float, Boolean, DateTime, ForeignKey, UniqueConstraint
+from sqlalchemy.orm import relationship
+from .database import Base
+
+def uid(): return str(uuid.uuid4())
+def now(): return datetime.now(timezone.utc)
+
+class Profile(Base):
+    __tablename__ = "profiles"
+    id = Column(String, primary_key=True, default=uid)
+    email = Column(String, unique=True, nullable=False, index=True)
+    display_name = Column(String, nullable=True)
+    password_hash = Column(String, nullable=True)  # null for Supabase-managed users
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+
+class Project(Base):
+    __tablename__ = "projects"
+    id = Column(String, primary_key=True, default=uid)
+    user_id = Column(String, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    description = Column(Text, nullable=True, default="")
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    agents = relationship("Agent", back_populates="project", cascade="all, delete-orphan")
+    api_keys = relationship("ApiKey", back_populates="project", cascade="all, delete-orphan")
+
+class Agent(Base):
+    __tablename__ = "agents"
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    description = Column(Text, nullable=True, default="")
+    framework = Column(String, nullable=True, default="custom")
+    integration_type = Column(String, nullable=True, default="custom")  # sdk|http|custom
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    project = relationship("Project", back_populates="agents")
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String, nullable=True, default="Default key")
+    key_hash = Column(String, unique=True, nullable=False, index=True)
+    key_prefix = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    project = relationship("Project", back_populates="api_keys")
+
+class Execution(Base):
+    __tablename__ = "executions"
+    __table_args__ = (UniqueConstraint("project_id", "client_execution_id", name="uq_execution_client_id"),)
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True, index=True)
+    status = Column(String, nullable=False, default="running", index=True)  # running|success|failed
+    input = Column(Text, nullable=True)
+    output = Column(Text, nullable=True)
+    model = Column(String, nullable=True)
+    prompt_tokens = Column(Integer, nullable=True)
+    completion_tokens = Column(Integer, nullable=True)
+    estimated_cost = Column(Float, nullable=True)
+    error = Column(Text, nullable=True)
+    source = Column(String, nullable=True, default="sdk")
+    client_execution_id = Column(String, nullable=True, index=True)
+    metadata_json = Column(Text, nullable=True)
+    started_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    duration_ms = Column(Integer, nullable=True)
+    events = relationship("ExecutionEvent", back_populates="execution", cascade="all, delete-orphan", order_by="ExecutionEvent.timestamp")
+    trace = relationship("Trace", back_populates="execution", uselist=False, cascade="all, delete-orphan")
+
+class ExecutionEvent(Base):
+    __tablename__ = "execution_events"
+    __table_args__ = (UniqueConstraint("execution_id", "client_event_id", name="uq_event_client_id"),)
+    id = Column(String, primary_key=True, default=uid)
+    execution_id = Column(String, ForeignKey("executions.id", ondelete="CASCADE"), nullable=False, index=True)
+    event_type = Column(String, nullable=False, index=True)
+    name = Column(String, nullable=True)
+    input = Column(Text, nullable=True)
+    output = Column(Text, nullable=True)
+    metadata_json = Column(Text, nullable=True)
+    timestamp = Column(DateTime(timezone=True), default=now, nullable=False)
+    duration_ms = Column(Integer, nullable=True)
+    status = Column(String, nullable=True)
+    client_event_id = Column(String, nullable=True, index=True)
+    execution = relationship("Execution", back_populates="events")
+
+# ---------------- Phase 2: tracing ----------------
+class Trace(Base):
+    """One trace per execution. Created explicitly by the SDK's trace mode,
+    or automatically alongside legacy executions (see main._ensure_trace)."""
+    __tablename__ = "traces"
+    __table_args__ = (UniqueConstraint("project_id", "client_trace_id", name="uq_trace_client_id"),)
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True, index=True)
+    execution_id = Column(String, ForeignKey("executions.id", ondelete="CASCADE"), nullable=True, unique=True, index=True)
+    client_trace_id = Column(String, nullable=True, index=True)
+    name = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="running", index=True)  # running|success|failed
+    started_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    duration_ms = Column(Integer, nullable=True)
+    metadata_json = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    execution = relationship("Execution", back_populates="trace")
+    spans = relationship("Span", back_populates="trace", cascade="all, delete-orphan", order_by="Span.started_at")
+
+class Span(Base):
+    """One operation within a trace (LLM call, tool call, external request, custom op)."""
+    __tablename__ = "spans"
+    __table_args__ = (UniqueConstraint("trace_id", "client_span_id", name="uq_span_client_id"),)
+    id = Column(String, primary_key=True, default=uid)
+    trace_id = Column(String, ForeignKey("traces.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    parent_span_id = Column(String, ForeignKey("spans.id", ondelete="CASCADE"), nullable=True, index=True)
+    parent_client_span_id = Column(String, nullable=True, index=True)  # resolves when parent span arrives (nested spans complete child-first)
+    client_span_id = Column(String, nullable=True, index=True)
+    span_type = Column(String, nullable=False, default="custom", index=True)  # llm|tool|http|custom|...
+    name = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="success", index=True)  # running|success|failed
+    input = Column(Text, nullable=True)
+    output = Column(Text, nullable=True)
+    model = Column(String, nullable=True)
+    prompt_tokens = Column(Integer, nullable=True)
+    completion_tokens = Column(Integer, nullable=True)
+    estimated_cost = Column(Float, nullable=True)
+    error_message = Column(Text, nullable=True)
+    started_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    duration_ms = Column(Integer, nullable=True)
+    metadata_json = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    trace = relationship("Trace", back_populates="spans")
+    parent = relationship("Span", remote_side=[id])
+
+# ---------------- Phase 2: alerts ----------------
+class AlertRule(Base):
+    __tablename__ = "alert_rules"
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    condition_type = Column(String, nullable=False, index=True)
+    # threshold_value semantics depend on condition_type:
+    #   duration_above -> milliseconds; cost_above -> USD; tokens_above -> tokens; agent_inactivity -> hours
+    threshold_value = Column(Float, nullable=True)
+    threshold_count = Column(Integer, nullable=True)  # consecutive_failures: N in a row
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="CASCADE"), nullable=True, index=True)  # null = all agents in project
+    severity = Column(String, nullable=False, default="warning")  # info|warning|critical
+    enabled = Column(Boolean, nullable=False, default=True)
+    cooldown_minutes = Column(Integer, nullable=False, default=60)
+    email_enabled = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
+
+class Alert(Base):
+    __tablename__ = "alerts"
+    __table_args__ = (UniqueConstraint("rule_id", "dedupe_key", name="uq_alert_dedupe"),)
+    id = Column(String, primary_key=True, default=uid)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    rule_id = Column(String, ForeignKey("alert_rules.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="SET NULL"), nullable=True, index=True)
+    execution_id = Column(String, ForeignKey("executions.id", ondelete="SET NULL"), nullable=True, index=True)
+    title = Column(String, nullable=False)
+    description = Column(Text, nullable=True, default="")
+    severity = Column(String, nullable=False, default="warning", index=True)
+    is_read = Column(Boolean, nullable=False, default=False, index=True)
+    dedupe_key = Column(String, nullable=False)
+    email_status = Column(String, nullable=False, default="not_configured")  # not_configured|sent|failed|skipped
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False, index=True)
+
+class NotificationPreference(Base):
+    __tablename__ = "notification_preferences"
+    id = Column(String, primary_key=True, default=uid)
+    user_id = Column(String, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    email_enabled = Column(Boolean, nullable=False, default=False)
+    email_address = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)

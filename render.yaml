@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: agentops-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    rootDir: backend
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        sync: false  # Supabase Postgres connection string (secret, backend only)
+      - key: SUPABASE_URL
+        sync: false  # https://<ref>.supabase.co — enables JWKS JWT verification
+      - key: SUPABASE_JWT_SECRET
+        sync: false  # legacy HS256 projects only; leave empty for JWKS projects
+      - key: FRONTEND_ORIGINS
+        sync: false  # explicit https://your-frontend-domain (wildcard refused in production)
+      - key: ALLOW_LOCAL_AUTH
+        value: "false"  # production uses Supabase Auth; see docs/DEPLOYMENT.md
+      - key: REDIS_URL
+        sync: false  # optional: enables distributed rate limiting across instances
+      - key: SENTRY_DSN
+        sync: false  # optional
+      - key: SMTP_HOST
+        sync: false  # optional: enables alert email delivery; without it alerts are in-app only
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_FROM
+        sync: false  # optional From address for alert emails
+      - key: ALERT_EVALUATION_INTERVAL_SECONDS
+        value: "0"  # >0 enables background agent-inactivity alert evaluation

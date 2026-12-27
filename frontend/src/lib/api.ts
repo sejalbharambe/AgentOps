@@ -1,0 +1,63 @@
+import { createClient } from "@supabase/supabase-js";
+
+export const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
+export const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
+export const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+export const supabase = supabaseConfigured ? createClient(supabaseUrl, supabaseAnonKey) : null;
+
+export interface User { id: string; email: string; display_name?: string | null; created_at?: string; auth_mode?: string }
+export interface Project { id: string; name: string; description?: string; created_at: string; agent_count?: number; execution_count?: number }
+export interface Agent { id: string; project_id: string; name: string; description?: string; framework?: string; integration_type?: string; created_at: string; last_seen_at?: string | null; status: string; execution_count: number; latest_execution?: Execution | null; successful_executions?: number; failed_executions?: number; success_rate?: number | null; avg_duration_ms?: number | null; total_tokens?: number | null; estimated_cost?: number | null }
+export interface Span { id: string; span_id: string; trace_id: string; parent_span_id?: string | null; parent_client_span_id?: string | null; client_span_id?: string | null; span_type: string; name: string; status: string; input?: string | null; output?: string | null; model?: string | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; estimated_cost?: number | null; error_message?: string | null; started_at: string; completed_at?: string | null; duration_ms?: number | null; metadata?: Record<string, unknown> | null; depth?: number }
+export interface Trace { id: string; trace_id: string; project_id: string; agent_id?: string | null; agent_name?: string | null; execution_id?: string | null; client_trace_id?: string | null; name: string; status: string; started_at: string; completed_at?: string | null; duration_ms?: number | null; span_count?: number; llm_spans?: number; tool_spans?: number; failed_spans?: number; total_tokens?: number | null; estimated_cost?: number | null; spans?: Span[]; execution?: Execution | null }
+export interface AlertRule { id: string; project_id: string; name: string; condition_type: string; threshold_value?: number | null; threshold_count?: number | null; agent_id?: string | null; severity: string; enabled: boolean; cooldown_minutes: number; email_enabled: boolean; created_at: string }
+export interface AlertItem { id: string; project_id: string; rule_id: string; agent_id?: string | null; agent_name?: string | null; execution_id?: string | null; title: string; description?: string | null; severity: string; is_read: boolean; email_status: string; created_at: string }
+export interface AgentStats { executions: number; successful_executions: number; failed_executions: number; success_rate: number | null; failure_rate?: number | null; avg_duration_ms: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens: number | null; estimated_cost: number | null }
+export interface AgentAnalytics { agent: Agent; period: { from: string | null; to: string | null; days: number }; stats: AgentStats; series: Overview["series"]; models: { model: string; executions: number; tokens: number | null; estimated_cost: number | null }[]; recent_errors: Execution[]; recent_executions: Execution[] }
+export interface Execution {
+  id: string; project_id: string; agent_id?: string | null; agent_name?: string | null; status: string;
+  input?: string | null; output?: string | null; model?: string | null;
+  prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null;
+  estimated_cost?: number | null; error?: string | null; source?: string | null;
+  started_at: string; completed_at?: string | null; duration_ms?: number | null;
+  metadata?: Record<string, unknown> | null; events?: ExecEvent[]; agent?: Agent | null;
+  trace_id?: string | null; client_trace_id?: string | null;
+}
+export interface ExecEvent { id: string; execution_id: string; event_type: string; name?: string | null; input?: string | null; output?: string | null; metadata?: Record<string, unknown> | null; timestamp: string; duration_ms?: number | null; status?: string | null }
+export interface Overview {
+  totals: { executions: number; success: number; failed: number; running: number; success_rate: number | null; avg_duration_ms: number | null; total_tokens: number | null; estimated_cost: number | null; cost_available: boolean; tokens_available?: boolean; connected_agents?: number; active_agents?: number; idle_agents?: number };
+  series: { date: string; total: number; success: number; failed: number; avg_duration_ms: number | null; tokens: number | null; cost: number | null }[];
+  agents: Agent[]; recent: Execution[]; recent_errors: Execution[]; recent_alerts?: AlertItem[]; project_count: number; agent_count: number; days?: number;
+  period?: { from: string | null; to: string | null; days: number };
+}
+export interface ApiKeyInfo { id: string; project_id: string; name: string; key_prefix: string; created_at: string; last_used_at?: string | null; revoked_at?: string | null }
+
+const TOKEN_KEY = "agentops_token";
+export function getToken(): string | null { return typeof window === "undefined" ? null : localStorage.getItem(TOKEN_KEY); }
+export function setToken(t: string | null) { if (typeof window !== "undefined") { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } }
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  let token = getToken();
+  if (supabaseConfigured && supabase) {
+    const { data } = await supabase.auth.getSession();
+    token = data.session?.access_token || token;
+  }
+  const res = await fetch(path, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(init.headers || {}) },
+  });
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try { const j = await res.json(); msg = j.detail || msg; } catch { /* keep default */ }
+    throw new Error(typeof msg === "string" ? msg : "Request failed. Please try again.");
+  }
+  return res.json() as Promise<T>;
+}
+
+export const fmtDuration = (ms?: number | null) => ms == null ? "—" : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+export const fmtCost = (v?: number | null) => v == null ? "Unavailable" : `$${v < 0.01 && v > 0 ? v.toFixed(6) : v.toFixed(4)}`;
+export const fmtDate = (s?: string | null) => s ? new Date(s).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "—";
+export const fmtNum = (v?: number | null) => v == null ? "Unavailable" : v.toLocaleString();
+export const truncate = (s?: string | null, n = 72) => !s ? "—" : s.length > n ? s.slice(0, n) + "…" : s;
+export function statusTone(s: string): "green" | "red" | "amber" | "zinc" { return s === "success" ? "green" : s === "failed" ? "red" : s === "running" ? "amber" : "zinc"; }
+export function agentTone(s: string): "green" | "amber" | "zinc" { return s === "active" ? "green" : s === "idle" ? "amber" : "zinc"; }
