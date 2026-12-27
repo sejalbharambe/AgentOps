@@ -5,6 +5,14 @@ import { Logo } from "@/components/logo";
 import { ThemeToggle } from "@/components/theme";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/lib/auth";
+import { useRouter } from "next/navigation";
+import { CreativeButton } from "@/components/marketing/CreativeButton";
+import Magnetic from "@/components/marketing/Magnetic";
+import ScrollOpacityText from "@/components/marketing/ScrollOpacityText";
+import RevealWords from "@/components/marketing/RevealWords";
+import ParallaxPreview from "@/components/marketing/ParallaxPreview";
+import SideMenu from "@/components/marketing/SideMenu";
+import StickyFooter from "@/components/marketing/StickyFooter";
 
 const previewRows = [
   { agent: "Customer Support Agent", input: "Where is my order?", status: "Success", dur: "1.84 s", tokens: "60", cost: "$0.000017" },
@@ -14,12 +22,14 @@ const previewRows = [
 
 export default function LandingPage() {
   const { user } = useAuth();
+  const router = useRouter();
+  const goStart = () => router.push(user ? "/dashboard" : "/signup");
   return (
     <div className="min-h-screen">
       <header className="sticky top-0 z-40 border-b border-zinc-200/70 bg-white/80 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/80">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <Logo />
-          <nav className="hidden items-center gap-8 text-sm text-zinc-600 dark:text-zinc-300 md:flex">
+          <nav className="hidden items-center gap-8 text-sm text-zinc-600 dark:text-zinc-300 lg:flex">
             <a href="#features" className="hover:text-zinc-900 dark:hover:text-white">Features</a>
             <a href="#how" className="hover:text-zinc-900 dark:hover:text-white">How it works</a>
             <a href="#integrations" className="hover:text-zinc-900 dark:hover:text-white">Integrations</a>
@@ -28,8 +38,9 @@ export default function LandingPage() {
           </nav>
           <div className="flex items-center gap-2">
             <ThemeToggle />
+            <SideMenu />
             {user ? <Link href="/dashboard"><Button>Open dashboard</Button></Link> : <>
-              <Link href="/login"><Button variant="ghost">Log in</Button></Link>
+              <span className="hidden sm:inline-flex"><Link href="/login"><Button variant="ghost">Log in</Button></Link></span>
               <Link href="/signup"><Button>Get started</Button></Link>
             </>}
           </div>
@@ -43,15 +54,15 @@ export default function LandingPage() {
             AgentOps is observability for AI agents you build anywhere. Connect your agent with our SDK or HTTP API and see every execution — inputs, outputs, tool calls, duration, tokens, cost and errors — in one place.
           </p>
           <div className="mt-8 flex flex-wrap justify-center gap-3">
-            <Link href={user ? "/dashboard" : "/signup"}><Button size="lg">Get started <ArrowRight className="h-4 w-4" /></Button></Link>
-            <a href="#how"><Button size="lg" variant="outline">See how it works</Button></a>
+            <Magnetic><CreativeButton variant="fill" size="lg" colors={{ background: "#18181b", text: "#ffffff", border: "#18181b", fill: "#059669", fillText: "#ffffff" }} onClick={goStart}>Get started <ArrowRight className="ml-2 h-4 w-4" /></CreativeButton></Magnetic>
+            <CreativeButton variant="roll" size="lg" colors={{ background: "#ffffff", text: "#18181b", border: "#d4d4d8", fill: "#18181b", fillText: "#ffffff" }} onClick={() => document.getElementById("how")?.scrollIntoView({ behavior: "smooth" })}>See how it works</CreativeButton>
           </div>
           <p className="mt-4 text-xs text-zinc-500">Free to self-host · No credit card · Your agents run where they already run — AgentOps only observes.</p>
         </section>
 
         {/* Dashboard preview (illustrative) */}
         <section className="mx-auto max-w-6xl px-4 sm:px-6">
-          <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-xl shadow-zinc-950/5 dark:border-zinc-800 dark:bg-zinc-900">
+          <ParallaxPreview><div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-xl shadow-zinc-950/5 dark:border-zinc-800 dark:bg-zinc-900">
             <div className="flex items-center gap-2 border-b border-zinc-200 px-5 py-3 dark:border-zinc-800">
               <span className="h-2.5 w-2.5 rounded-full bg-zinc-300" /><span className="h-2.5 w-2.5 rounded-full bg-zinc-300" /><span className="h-2.5 w-2.5 rounded-full bg-zinc-300" />
               <span className="ml-3 text-xs text-zinc-500">AgentOps dashboard — preview</span>
@@ -73,11 +84,20 @@ export default function LandingPage() {
               ))}
             </div>
           </div>
+          </ParallaxPreview>
           <p className="mt-3 text-center text-[11px] text-zinc-400">Illustrative preview. In the product, every number comes from executions your agents actually send.</p>
         </section>
 
+        {/* Scroll-opacity statement (text-opacity-scroll Word mechanism) */}
+        <section className="mx-auto max-w-5xl px-4 py-20 sm:px-6 sm:py-28">
+          <ScrollOpacityText
+            className="text-center text-3xl leading-snug font-medium tracking-tight text-zinc-900 dark:text-zinc-100 sm:text-5xl"
+            text="Every execution, tool call, token, and error — recorded as it happens, and explained when it deviates."
+          />
+        </section>
+
         <section id="features" className="mx-auto max-w-6xl px-4 py-24 sm:px-6">
-          <h2 className="text-center text-3xl font-semibold tracking-tight">Everything you need to trust your agents</h2>
+          <h2 className="text-center text-3xl font-semibold tracking-tight"><RevealWords text="Everything you need to trust your agents" /></h2>
           <p className="mx-auto mt-3 max-w-xl text-center text-zinc-600 dark:text-zinc-400">Deep visibility into externally-built agents — no need to move them onto our platform.</p>
           <div className="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {[
@@ -130,7 +150,7 @@ with client.trace(agent_name="Customer Support Agent",
 
         <section id="integrations" className="mx-auto max-w-6xl px-4 py-24 sm:px-6">
           <div className="mx-auto max-w-2xl text-center">
-            <h2 className="text-3xl font-semibold tracking-tight">Works with the agents you already have</h2>
+            <h2 className="text-3xl font-semibold tracking-tight"><RevealWords text="Works with the agents you already have" /></h2>
             <p className="mt-3 text-zinc-600 dark:text-zinc-400">Any agent that can make an HTTPS request — or any Python agent using our SDK. LangChain, LangGraph, custom code, or your own framework: if it can send events, AgentOps can monitor it.</p>
             <div className="mt-8 flex flex-wrap justify-center gap-2">
               {["Python SDK", "JavaScript / TypeScript SDK", "HTTP ingestion API", "OpenTelemetry (OTLP/JSON)", "LangChain", "LangGraph", "OpenAI", "Anthropic", "Custom agents"].map((x) => (
@@ -138,7 +158,7 @@ with client.trace(agent_name="Customer Support Agent",
               ))}
             </div>
             <p className="mt-6 flex items-center justify-center gap-2 text-sm text-zinc-500"><Search className="h-4 w-4" /> AgentOps monitors agents through supported integrations only — it never claims automatic access to platforms that don’t expose one.</p>
-            <div className="mt-10"><Link href={user ? "/dashboard" : "/signup"}><Button size="lg">Start monitoring <ArrowRight className="h-4 w-4" /></Button></Link></div>
+            <div className="mt-10 flex justify-center"><CreativeButton variant="dot" size="lg" colors={{ background: "#18181b", text: "#ffffff", border: "#18181b", fill: "#059669", fillText: "#ffffff" }} onClick={goStart}>Start monitoring</CreativeButton></div>
           </div>
         </section>
 
@@ -162,12 +182,12 @@ with client.trace(agent_name="Customer Support Agent",
               ))}
             </div>
             <p className="mx-auto mt-8 max-w-2xl text-center text-xs text-zinc-500">Paid checkout is enabled per deployment by the instance owner (Stripe). Until then, paid plans show their limits honestly in-app without a checkout button. Usage is always calculated from your actual stored telemetry — successes, failures, and everything between.</p>
-            <div className="mt-8 text-center"><Link href={user ? "/dashboard" : "/signup"}><Button size="lg">Start free <ArrowRight className="h-4 w-4" /></Button></Link></div>
+            <div className="mt-8 flex justify-center"><Magnetic><CreativeButton variant="fill" size="lg" colors={{ background: "#18181b", text: "#ffffff", border: "#18181b", fill: "#059669", fillText: "#ffffff" }} onClick={goStart}>Start free <ArrowRight className="ml-2 h-4 w-4" /></CreativeButton></Magnetic></div>
           </div>
         </section>
 
         <section id="faq" className="mx-auto max-w-3xl px-4 py-24 sm:px-6">
-          <h2 className="text-center text-3xl font-semibold tracking-tight">Frequently asked questions</h2>
+          <h2 className="text-center text-3xl font-semibold tracking-tight"><RevealWords text="Frequently asked questions" /></h2>
           <div className="mt-10 space-y-3">
             {[
               { q: "Is AgentOps an agent builder?", a: "No. AgentOps is observability for agents you build elsewhere. Your agents keep running in your own stack; AgentOps receives their telemetry through supported integrations and helps you understand, diagnose, and improve them." },
@@ -186,13 +206,36 @@ with client.trace(agent_name="Customer Support Agent",
         </section>
       </main>
 
-      <footer className="border-t border-zinc-200 dark:border-zinc-800">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-8 text-sm text-zinc-500 sm:px-6">
-          <Logo />
-          <p>© {new Date().getFullYear()} AgentOps. AI agent observability for teams who ship.</p>
-          <div className="flex flex-wrap gap-5"><Link href="/login" className="hover:text-zinc-900 dark:hover:text-white">Log in</Link><Link href="/signup" className="hover:text-zinc-900 dark:hover:text-white">Get started</Link><a href="#features" className="hover:text-zinc-900 dark:hover:text-white">Features</a><a href="#faq" className="hover:text-zinc-900 dark:hover:text-white">FAQ</a><Link href="/privacy" className="hover:text-zinc-900 dark:hover:text-white">Privacy</Link><Link href="/terms" className="hover:text-zinc-900 dark:hover:text-white">Terms</Link></div>
+      <StickyFooter height={480}>
+        <div className="flex h-full w-full flex-col justify-between bg-zinc-950 px-6 py-10 text-zinc-300 sm:px-12">
+          <div className="flex flex-wrap justify-between gap-10">
+            <div className="max-w-xs">
+              <div className="text-white"><Logo href="/" /></div>
+              <p className="mt-4 text-sm leading-relaxed text-zinc-400">Observability and intelligence for externally-built AI agents — through SDKs, HTTP, and OpenTelemetry. Your agents run where they already run.</p>
+            </div>
+            <div className="flex gap-16 text-sm">
+              <div className="flex flex-col gap-2">
+                <p className="mb-1 text-xs font-semibold tracking-wider text-zinc-500 uppercase">Product</p>
+                <a href="#features" className="hover:text-white">Features</a>
+                <a href="#how" className="hover:text-white">How it works</a>
+                <a href="#pricing" className="hover:text-white">Pricing</a>
+                <a href="#faq" className="hover:text-white">FAQ</a>
+              </div>
+              <div className="flex flex-col gap-2">
+                <p className="mb-1 text-xs font-semibold tracking-wider text-zinc-500 uppercase">Account</p>
+                <Link href="/signup" className="hover:text-white">Get started</Link>
+                <Link href="/login" className="hover:text-white">Log in</Link>
+                <Link href="/privacy" className="hover:text-white">Privacy</Link>
+                <Link href="/terms" className="hover:text-white">Terms</Link>
+              </div>
+            </div>
+          </div>
+          <div className="flex items-end justify-between gap-4">
+            <p className="text-[16vw] leading-[0.8] font-semibold tracking-tight text-white sm:text-[11vw] lg:text-[8.5rem]">AgentOps</p>
+            <p className="shrink-0 text-xs text-zinc-500">© {new Date().getFullYear()} AgentOps</p>
+          </div>
         </div>
-      </footer>
+      </StickyFooter>
     </div>
   );
 }
