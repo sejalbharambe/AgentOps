@@ -1,0 +1,6 @@
+{
+  "name": "agentops-examples",
+  "private": true,
+  "type": "module",
+  "description": "Runnable AgentOps examples (Python, Node.js, TypeScript, HTTP, OpenTelemetry)."
+}

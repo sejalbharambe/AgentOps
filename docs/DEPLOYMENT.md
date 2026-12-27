@@ -81,6 +81,12 @@ Notes:
 - Optional env: `AGENT_ACTIVE_MINUTES` / `AGENT_IDLE_MINUTES` (agent status from telemetry), `ALERT_EVALUATION_INTERVAL_SECONDS` (>0 enables background inactivity evaluation; 0 = lazy on alert reads), and `SMTP_HOST/PORT/USER/PASSWORD/FROM/TLS`. Without `SMTP_HOST`, email-enabled alert rules record `email_status="not_configured"` and in-app alerts still work — never claims delivery.
 - Local SQLite development: startup backfills traces for existing executions and adds new columns automatically (`ensure_added_columns`); no manual migration needed locally.
 
+## Phase 3 notes
+
+- No new database migration: the OpenTelemetry endpoint (`POST /api/v1/ingest/otlp/traces`, OTLP/JSON subset) and the JS/TS SDK write into the Phase 2 trace/span tables. See `docs/INTEGRATIONS.md`.
+- The OTLP endpoint is delta-free and stateless (safe behind multiple instances); replays dedupe by span ID. External collectors are not bundled — point your own OTLP/JSON exporter at the endpoint if you use one.
+- Publish `sdk-js/` to npm yourself when ready (`cd sdk-js && npm run build && npm publish`); it has zero runtime dependencies and `typescript` is a devDependency only.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |

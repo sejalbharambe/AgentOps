@@ -100,6 +100,7 @@ Interactive docs at `/docs` when running. Key endpoints:
 - Keys: `POST/GET /api/v1/projects/{id}/api-keys`, `POST .../{key_id}/revoke|rotate`
 - Ingestion (API-key auth): `POST /api/v1/ingest/executions`, `POST /api/v1/ingest/executions/{id}/events`, `POST /api/v1/ingest/events`, `POST /api/v1/ingest/executions/{id}/complete`
 - Traces (API-key auth): `POST /api/v1/ingest/traces`, `POST /api/v1/ingest/traces/{trace_id}/spans`, `POST /api/v1/ingest/traces/{trace_id}/complete`
+- OpenTelemetry (API-key auth, OTLP/JSON subset): `POST /api/v1/ingest/otlp/traces` — see [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for the exact supported-field mapping and limitations (no protobuf/metrics/logs)
 - Reads: `GET /api/v1/executions` (filters: agent, status, search, date range, `trace_id`, `model`, span type, `has_error`), `GET /api/v1/executions/{id}`
 - Traces (dashboard auth): `GET /api/v1/traces` (filters: project, agent, status, search, date range), `GET /api/v1/traces/{id}` (nested spans with depth), `GET /api/v1/spans/{id}`
 - Analytics: `GET /api/v1/analytics/overview?project_id=&days=14` (or `date_from`/`date_to`; hourly buckets ≤48h, daily otherwise), `GET /api/v1/agents/{id}/analytics?days=|date_from&date_to`, `GET /api/v1/analytics/agents/compare?agent_ids=a,b&days=14` (max 10 agents)
@@ -144,10 +145,22 @@ Without Supabase configured everything still runs end-to-end on SQLite + local a
 ## Tests
 
 ```bash
-cd backend && python -m pytest tests/ -q   # 50 tests: journey, auth, cross-user isolation,
-                                           # API-key lifecycle, ingestion, rate limiting, SDK,
-                                           # Phase 2 tracing/analytics/alerts/dashboard filters
+cd backend && python -m pytest tests/ -q   # 57 tests: journey, auth, cross-user isolation,
+                                           # API-key lifecycle, ingestion, rate limiting, SDKs,
+                                           # Phase 2 tracing/analytics/alerts, Phase 3 OTLP
+cd sdk-js && npm install && npm test       # 9 JS SDK unit tests (node:test, fake transport)
 ```
+
+## Integrations (Phase 3)
+
+Four ways to connect an externally-built agent — full guide in [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md):
+
+- **Python SDK** (`sdk/`): `client.trace(...)` + nested `trace.span(...)`, legacy-compatible.
+- **JavaScript/TypeScript SDK** (`sdk-js/`, zero runtime deps, Node ≥ 18): `new AgentOps({ apiKey })`, callback or manual traces, retries/timeouts, offline buffering + `flush()`, optional redaction; telemetry failures never crash your agent unless `strict`.
+- **HTTP API**: trace/span/complete endpoints with idempotent client IDs (see `examples/http_example.py`).
+- **OpenTelemetry**: OTLP/JSON subset at `POST /api/v1/ingest/otlp/traces` (documented mapping + limits; protobuf/metrics/logs not supported).
+
+Runnable samples: `examples/sample_agent.py`, `examples/node_sample.mjs`, `examples/typescript_sample.ts`, `examples/http_example.py`, `examples/otel_example.py`. The **Connect Agent** page now offers all four integrations with setup/env/code copy blocks and a labelled test event per integration.
 
 ## Honest MVP limits
 
@@ -156,6 +169,7 @@ cd backend && python -m pytest tests/ -q   # 50 tests: journey, auth, cross-user
 - Pricing lives in `backend/app/pricing.json` (overridable via `PRICING_JSON`); unknown models show cost as Unavailable.
 - Automated redaction is pattern-based and incomplete (see above).
 - No automatic integration with ChatGPT custom GPTs/skills or similar closed platforms.
+- OpenTelemetry support is an OTLP/JSON subset (traces only): no protobuf encoding, metrics, logs, sampling, or collector deployment. Unsupported fields are ignored or rejected with `422`, never silently invented.
 - Alert email requires self-configured SMTP (`SMTP_*`); there is no hosted email provider, SMS, Slack, or webhook delivery.
 - Comparison values that were never reported (tokens for agents that don't send usage, costs for unpriced models) show “Unavailable” — they are not borrowed across agents.
 - See [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) for the full Phase 1.5 findings list and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the production checklist and troubleshooting guide.

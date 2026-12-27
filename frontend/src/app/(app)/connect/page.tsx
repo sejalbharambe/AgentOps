@@ -44,7 +44,7 @@ export default function ConnectPage() {
   const [agentId, setAgentId] = React.useState("");
   const [plainKey, setPlainKey] = React.useState<string | null>(null);
   const [keySaved, setKeySaved] = React.useState(false);
-  const [tab, setTab] = React.useState<"sdk" | "http">("sdk");
+  const [tab, setTab] = React.useState<"python" | "javascript" | "http" | "opentelemetry">("python");
   const [testResult, setTestResult] = React.useState<string | null>(null);
   const [testBusy, setTestBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -90,7 +90,7 @@ export default function ConnectPage() {
   const sendTest = async () => {
     setTestBusy(true); setTestResult(null); setError(null);
     try {
-      const r = await api<{ id: string }>(`/api/v1/projects/${projectId}/test-event`, { method: "POST", body: JSON.stringify({ agent_id: agentId || undefined }) });
+      const r = await api<{ id: string }>(`/api/v1/projects/${projectId}/test-event`, { method: "POST", body: JSON.stringify({ agent_id: agentId || undefined, integration: tab }) });
       setTestResult(r.id);
     } catch (e) { setError(e instanceof Error ? e.message : "Test event failed."); } finally { setTestBusy(false); }
   };
@@ -139,6 +139,54 @@ curl -X POST "${endpoint}/api/v1/ingest/executions/<EXECUTION_ID>/complete" \\
   -H "Content-Type: application/json" \\
   -d '{"status": "success", "output": "Your order will arrive tomorrow.",
        "model": "gpt-4o-mini", "prompt_tokens": 42, "completion_tokens": 18}'`;
+
+  const jsCode = `# Install: npm install agentops-sdk   (Node >= 18; TypeScript types included)
+# Environment: AGENTOPS_API_KEY=ao_live_...  AGENTOPS_ENDPOINT=${endpoint || "https://your-agentops-api"}
+
+import { AgentOps } from "agentops-sdk";
+
+const client = new AgentOps({
+  apiKey: process.env.AGENTOPS_API_KEY!,
+  endpoint: process.env.AGENTOPS_ENDPOINT,
+  redact: true, // optional best-effort scrubbing of secrets/PII
+});
+
+const answer = await client.trace(
+  { agentName: "${selectedAgent?.name || "Customer Support Agent"}", framework: "node", input: "Where is my order?" },
+  async (trace) => {
+    const result = await trace.span("track_order", { spanType: "tool" }, async (span) => {
+      const r = await trackOrder("A-1024");       // <-- your existing tool
+      span.setOutput(r);
+      return r;
+    });
+    await trace.span("Generate reply", async (span) => {
+      const text = await runMyExistingAgent(result); // <-- your existing LLM/agent code
+      span.setModelUsage({ model: "gpt-4o-mini", promptTokens: 42, completionTokens: 18 });
+      span.setOutput(text);
+      return text;
+    });
+    return result;
+  },
+);`;
+  const otelCode = `# Point any OpenTelemetry exporter (OTLP/JSON) at AgentOps:
+#   POST ${endpoint || "https://your-agentops-api"}/api/v1/ingest/otlp/traces
+#   Header: X-API-Key: ao_live_...
+#
+# Resource attributes that matter:
+#   service.name          -> agent name (auto-registered in this project)
+#   agentops.agent_id     -> existing agent UUID in this project (wins over service.name)
+#   agentops.framework    -> framework label (default "opentelemetry")
+#
+# Span mapping: traceId/spanId/parentSpanId -> trace + nested spans,
+# status.code 2 -> failed, "exception" events -> error message,
+# attributes model / gen_ai.usage.*_tokens -> model usage,
+# kind CLIENT/SERVER -> http spans, gen_ai.* attributes -> llm spans.
+#
+# Or send a payload directly (see examples/otel_example.py in the repo):
+curl -X POST "${endpoint || "https://your-agentops-api"}/api/v1/ingest/otlp/traces" \\
+  -H "X-API-Key: ${plainKey || "YOUR_AGENTOPS_API_KEY"}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"OTEL Agent"}}]},"scopeSpans":[{"scope":{"name":"my-agent"},"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"b9c7c989b915b9a1","name":"Support request","kind":1,"startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000001200000000","attributes":[],"status":{"code":1}}]}]}]}'`;
 
   return (
     <>
@@ -190,15 +238,27 @@ curl -X POST "${endpoint}/api/v1/ingest/executions/<EXECUTION_ID>/complete" \\
         </Step>
 
         <Step n={4} title="Wire up your agent" done={!!testResult}>
-          <div className="mb-3 flex gap-1">
-            {(["sdk", "http"] as const).map((t) => (
-              <button key={t} onClick={() => setTab(t)} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${tab === t ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}>{t === "sdk" ? "Python SDK" : "HTTP API"}</button>
+          <div className="mb-3 flex flex-wrap gap-1">
+            {([
+              ["python", "Python SDK"],
+              ["javascript", "JavaScript / TypeScript SDK"],
+              ["http", "HTTP API"],
+              ["opentelemetry", "OpenTelemetry"],
+            ] as const).map(([t, label]) => (
+              <button key={t} onClick={() => { setTab(t); setTestResult(null); }} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${tab === t ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}>{label}</button>
             ))}
           </div>
-          <CodeBlock title={tab === "sdk" ? "Python — agentops_sdk" : "HTTP — curl"} code={tab === "sdk" ? sdkCode : httpCode} />
-          <p className="mt-3 text-xs text-zinc-500">
-            The SDK records start/finish automatically, captures exceptions as failed executions, and never crashes your agent on telemetry errors (unless <code>strict=True</code>). Record LLM calls with <code>execution.record_llm_call(model=…, prompt_tokens=…, completion_tokens=…)</code> and tools with <code>execution.record_tool_call(name, input=…, output=…)</code>.
-          </p>
+          {tab === "python" && <CodeBlock title="Python — pip install agentops-sdk" code={sdkCode} />}
+          {tab === "javascript" && <CodeBlock title="JavaScript / TypeScript — npm install agentops-sdk" code={jsCode} />}
+          {tab === "http" && <CodeBlock title="HTTP API — curl" code={httpCode} />}
+          {tab === "opentelemetry" && <CodeBlock title="OpenTelemetry — OTLP/JSON endpoint" code={otelCode} />}
+          <div className="mt-3 rounded-lg bg-zinc-50 px-3 py-2 text-xs leading-relaxed text-zinc-600 dark:bg-zinc-800/60 dark:text-zinc-300">
+            <strong>Environment:</strong> <code>AGENTOPS_API_KEY</code> (your key above — server-side only, never browser code) and <code>AGENTOPS_ENDPOINT</code> = <code>{endpoint || "https://your-agentops-api"}</code>.{" "}
+            {tab === "python" && <>The Python SDK records start/finish automatically, captures exceptions as failed executions, and never crashes your agent on telemetry errors (unless <code>strict=True</code>). Nested spans via <code>trace.span(name, span_type=…)</code>.</>}
+            {tab === "javascript" && <>The JS/TS SDK mirrors the Python one: callback or manual traces, nested <code>trace.span(...)</code>, <code>setModelUsage</code>, retries with timeouts, offline buffering + <code>client.flush()</code>, optional <code>redact: true</code>. Telemetry failures never crash your agent unless <code>strict: true</code>.</>}
+            {tab === "http" && <>Create a trace, add spans, then complete it. <code>client_trace_id</code>/<code>client_span_id</code> make retries safe — duplicates are deduplicated, never double-recorded. Full guide: <code>docs/INTEGRATIONS.md</code>.</>}
+            {tab === "opentelemetry" && <>Supported subset: OTLP/JSON traces with hex trace/span IDs, parent links, nanosecond timestamps, status codes, exception events, and the attribute mapping shown above. Metrics/logs and sampling are not ingested — see the integration guide for the exact supported list.</>}
+          </div>
           <div className="mt-5 border-t border-zinc-100 pt-4 dark:border-zinc-800">
             <h4 className="text-sm font-semibold">Verify the connection</h4>
             <p className="mt-1 text-sm text-zinc-500">Send a clearly-labelled test execution to this project’s dashboard to confirm end-to-end recording, then run your real agent above.</p>

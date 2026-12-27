@@ -335,6 +335,7 @@ class CompleteIn(BaseModel):
     completed_at: Optional[str] = None
 class TestEventIn(BaseModel):
     agent_id: Optional[str] = None
+    integration: Optional[str] = Field(None, pattern=r"^(python|javascript|typescript|http|opentelemetry)$")
 
 # ---------- health / meta ----------
 @app.get("/health")
@@ -800,9 +801,12 @@ def test_event(project_id: str, body: TestEventIn, user: Profile = Depends(get_c
         agent = db.query(Agent).filter(Agent.project_id == project_id).order_by(desc(Agent.created_at)).first()
         if not agent: raise HTTPException(400, "Register an agent first, then send a test event.")
     started = datetime.now(timezone.utc)
+    label = {"python": "Python SDK", "javascript": "JavaScript SDK", "typescript": "TypeScript SDK",
+             "http": "HTTP API", "opentelemetry": "OpenTelemetry"}.get(body.integration or "", "dashboard")
     e = Execution(project_id=project_id, agent_id=agent.id, status="success",
-                  input="Where is my order? (dashboard test event)", output="Your order will arrive tomorrow. (dashboard test event)",
+                  input=f"Where is my order? (test event — {label})", output=f"Your order will arrive tomorrow. (test event — {label})",
                   model="gpt-4o-mini", prompt_tokens=42, completion_tokens=18, source="dashboard_test",
+                  metadata_json=json.dumps({"integration": body.integration or "dashboard", "test_event": True}),
                   started_at=started, completed_at=started + timedelta(milliseconds=1840), duration_ms=1840)
     e.estimated_cost = estimate_cost(e.model, e.prompt_tokens, e.completion_tokens)
     db.add(e); db.flush()
@@ -1010,6 +1014,217 @@ def complete_trace(trace_id: str, body: TraceCompleteIn, request: Request, db: S
     db.commit(); db.refresh(e)
     _evaluate_execution_alerts(db, e)
     return {"trace": trace_out(tr), "execution": exec_out(e)}
+
+# ---------- Phase 3: OpenTelemetry-compatible ingestion (OTLP/JSON subset) ----------
+# Supported subset (documented honestly in docs/INTEGRATIONS.md):
+#   POST /api/v1/ingest/otlp/traces  {"resourceSpans":[{"resource":{"attributes":[...]},
+#     "scopeSpans":[{"scope":{"name":...},"spans":[{traceId, spanId, parentSpanId, name,
+#     kind, startTimeUnixNano, endTimeUnixNano, attributes, status:{code,message}, events}]}]}]}
+# Attribute values use the OTLP JSON encoding ({stringValue}|{intValue}|{doubleValue}|{boolValue}|{arrayValue}).
+# Traces are grouped by traceId; spans dedupe by spanId; agent comes from the
+# `agentops.agent_id` resource attribute or `service.name` (auto-registered).
+
+_OTLP_MAX_SPANS = 1000
+_OTLP_MODEL_KEYS = ("model", "gen_ai.response.model", "gen_ai.request.model", "llm.model_name", "openai.model")
+_OTLP_PROMPT_KEYS = ("prompt_tokens", "gen_ai.usage.input_tokens", "llm.token_count.prompt", "input_tokens")
+_OTLP_COMPLETION_KEYS = ("completion_tokens", "gen_ai.usage.output_tokens", "llm.token_count.completion", "output_tokens")
+_OTLP_INPUT_KEYS = ("agentops.input", "input", "gen_ai.prompt")
+_OTLP_OUTPUT_KEYS = ("agentops.output", "output", "gen_ai.completion.0.text")
+
+def _otlp_value(v):
+    if not isinstance(v, dict):
+        return v
+    if "stringValue" in v: return v["stringValue"]
+    if "boolValue" in v: return bool(v["boolValue"])
+    if "intValue" in v:
+        try: return int(v["intValue"])
+        except (TypeError, ValueError): return None
+    if "doubleValue" in v:
+        try: return float(v["doubleValue"])
+        except (TypeError, ValueError): return None
+    if "arrayValue" in v:
+        return [_otlp_value(x) for x in ((v["arrayValue"] or {}).get("values") or [])]
+    if "kvlistValue" in v:
+        return _otlp_attrs((v["kvlistValue"] or {}).get("values") or [])
+    return None
+
+def _otlp_attrs(attrs):
+    out = {}
+    if not isinstance(attrs, list):
+        return out
+    for a in attrs:
+        if isinstance(a, dict) and isinstance(a.get("key"), str):
+            val = _otlp_value(a.get("value"))
+            if val is not None:
+                out[a["key"]] = val
+    return out
+
+def _otlp_time(nano):
+    try:
+        return datetime.fromtimestamp(int(nano) // 1000 / 1_000_000, tz=timezone.utc)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+def _otlp_first(attrs, keys):
+    for k in keys:
+        if attrs.get(k) is not None:
+            return attrs[k]
+    return None
+
+def _otlp_int(v):
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+def _otlp_span_type(kind, attrs):
+    if any(k.startswith("gen_ai.") or k.startswith("llm.") or k in ("model", "openai.model") for k in attrs):
+        return "llm"
+    if any(k.startswith("http.") or k.startswith("db.") for k in attrs):
+        return "http"
+    return {2: "http", 3: "http"}.get(kind, "custom")
+
+@app.post("/api/v1/ingest/otlp/traces")
+async def ingest_otlp_traces(request: Request, db: Session = Depends(get_db)):
+    _, project = get_ingest_auth(request, db)
+    try:
+        payload = json.loads(request._body) if getattr(request, "_body", None) else await request.json()
+    except Exception:
+        raise HTTPException(422, "OpenTelemetry payload must be valid OTLP/JSON.")
+    if not isinstance(payload, dict) or not isinstance(payload.get("resourceSpans"), list) or not payload["resourceSpans"]:
+        raise HTTPException(422, "OTLP payload must contain a non-empty 'resourceSpans' array.")
+    # Flatten + validate first (fail the whole request atomically on bad input).
+    flat = []
+    for rs in payload["resourceSpans"]:
+        if not isinstance(rs, dict):
+            raise HTTPException(422, "Each resourceSpans entry must be an object.")
+        resource_attrs = _otlp_attrs((rs.get("resource") or {}).get("attributes"))
+        scope_spans = rs.get("scopeSpans") or []
+        if not isinstance(scope_spans, list):
+            raise HTTPException(422, "'scopeSpans' must be an array.")
+        for ss in scope_spans:
+            if not isinstance(ss, dict):
+                raise HTTPException(422, "Each scopeSpans entry must be an object.")
+            scope_name = ((ss.get("scope") or {}).get("name") or "") if isinstance(ss.get("scope"), dict) else ""
+            for sp in (ss.get("spans") or []):
+                if not isinstance(sp, dict):
+                    raise HTTPException(422, "Each span must be an object.")
+                tid, sid = sp.get("traceId"), sp.get("spanId")
+                if not isinstance(tid, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", tid):
+                    raise HTTPException(422, "Span 'traceId' must be 32 hex characters.")
+                if not isinstance(sid, str) or not re.fullmatch(r"[0-9a-fA-F]{16}", sid):
+                    raise HTTPException(422, "Span 'spanId' must be 16 hex characters.")
+                if not sp.get("name") or not isinstance(sp.get("name"), str):
+                    raise HTTPException(422, "Span 'name' is required.")
+                pid = sp.get("parentSpanId") or None
+                if pid is not None and (not isinstance(pid, str) or not re.fullmatch(r"[0-9a-fA-F]{16}", pid)):
+                    raise HTTPException(422, "Span 'parentSpanId' must be 16 hex characters when present.")
+                flat.append((resource_attrs, scope_name, sp))
+                if len(flat) > _OTLP_MAX_SPANS:
+                    raise HTTPException(422, f"Too many spans in one request (max {_OTLP_MAX_SPANS}).")
+    if not flat:
+        raise HTTPException(422, "OTLP payload contained no spans.")
+    # Group by trace, preserving first-seen order.
+    by_trace = {}
+    for resource_attrs, scope_name, sp in flat:
+        by_trace.setdefault(sp["traceId"].lower(), []).append((resource_attrs, scope_name, sp))
+    traces_created, spans_created, spans_duplicate, trace_ids = 0, 0, 0, []
+    executions_to_evaluate = []
+    for client_trace_id, items in by_trace.items():
+        resource_attrs = items[0][0]
+        agent_id_attr = resource_attrs.get("agentops.agent_id")
+        agent_name = resource_attrs.get("service.name") or items[0][1] or "OpenTelemetry Agent"
+        framework = resource_attrs.get("agentops.framework") or "opentelemetry"
+        tr = db.query(Trace).filter(Trace.project_id == project.id, Trace.client_trace_id == client_trace_id).first()
+        if not tr:
+            # agentops.agent_id only wins when it names an agent in THIS project
+            # (cross-project ids must never leak); otherwise fall back to service.name.
+            valid_agent_id = None
+            if isinstance(agent_id_attr, str) and db.query(Agent).filter(Agent.id == agent_id_attr, Agent.project_id == project.id).first():
+                valid_agent_id = agent_id_attr
+            agent = resolve_agent(db, project, valid_agent_id,
+                                  None if valid_agent_id else str(agent_name)[:160], str(framework)[:80])
+            started = min((_otlp_time(sp.get("startTimeUnixNano")) for _, _, sp in items if _otlp_time(sp.get("startTimeUnixNano"))), default=datetime.now(timezone.utc))
+            root = next((sp for _, _, sp in sorted(items, key=lambda it: it[2].get("startTimeUnixNano") or "0") if not sp.get("parentSpanId")), None)
+            root_attrs = _otlp_attrs(root.get("attributes")) if root else {}
+            e = Execution(project_id=project.id, agent_id=agent.id if agent else None, status="running",
+                          input=to_text(_otlp_first(root_attrs, _OTLP_INPUT_KEYS)),
+                          output=to_text(_otlp_first(root_attrs, _OTLP_OUTPUT_KEYS)),
+                          model=_otlp_first(root_attrs, _OTLP_MODEL_KEYS), source="opentelemetry",
+                          client_execution_id=client_trace_id, started_at=started,
+                          metadata_json=json.dumps({"resource": resource_attrs, "scope": items[0][1] or None}))
+            db.add(e); db.flush()
+            tr = Trace(project_id=project.id, agent_id=agent.id if agent else None, execution_id=e.id,
+                       client_trace_id=client_trace_id,
+                       name=(root or {}).get("name") or str(agent_name), status="running",
+                       started_at=started, metadata_json=json.dumps({"resource": resource_attrs, "scope": items[0][1] or None}))
+            db.add(tr); db.flush()
+            traces_created += 1
+            _trace_lifecycle_event(db, e, "started", "Execution started", None, "running", started,
+                                   client_event_id=f"trace-start:{client_trace_id}")
+        trace_ids.append(tr.id)
+        e = db.query(Execution).filter(Execution.id == tr.execution_id).first()
+        ends = []
+        any_failed = False
+        for _, _, sp in sorted(items, key=lambda it: it[2].get("startTimeUnixNano") or "0"):
+            attrs = _otlp_attrs(sp.get("attributes"))
+            start = _otlp_time(sp.get("startTimeUnixNano")) or tr.started_at
+            end = _otlp_time(sp.get("endTimeUnixNano"))
+            if end: ends.append(end)
+            status_obj = sp.get("status") if isinstance(sp.get("status"), dict) else {}
+            exc_msgs = []
+            for ev in (sp.get("events") or []):
+                if isinstance(ev, dict) and ev.get("name") == "exception":
+                    ev_attrs = _otlp_attrs(ev.get("attributes"))
+                    exc_msgs.append(str(ev_attrs.get("exception.message") or ev_attrs.get("message") or "exception"))
+            failed = status_obj.get("code") == 2 or bool(exc_msgs)
+            any_failed = any_failed or failed
+            meta = {k: v for k, v in attrs.items()}
+            meta["resource"] = resource_attrs
+            span_in = SpanIn(
+                client_span_id=sp["spanId"].lower(),
+                parent_client_span_id=(sp.get("parentSpanId") or "").lower() or None,
+                span_type=_otlp_span_type(sp.get("kind") if isinstance(sp.get("kind"), int) else None, attrs),
+                name=sp["name"][:300],
+                status="failed" if failed else ("success" if end else "running"),
+                input=_otlp_first(attrs, _OTLP_INPUT_KEYS),
+                output=_otlp_first(attrs, _OTLP_OUTPUT_KEYS),
+                model=str(_otlp_first(attrs, _OTLP_MODEL_KEYS))[:120] if _otlp_first(attrs, _OTLP_MODEL_KEYS) is not None else None,
+                prompt_tokens=_otlp_int(_otlp_first(attrs, _OTLP_PROMPT_KEYS)),
+                completion_tokens=_otlp_int(_otlp_first(attrs, _OTLP_COMPLETION_KEYS)),
+                error_message=(status_obj.get("message") or (exc_msgs[0] if exc_msgs else None)) if failed else None,
+                started_at=start.isoformat(), completed_at=end.isoformat() if end else None,
+                metadata=meta or None,
+            )
+            _, created = _create_span(db, tr, span_in)
+            if created: spans_created += 1
+            else: spans_duplicate += 1
+        # Finalize the trace once we have end times (idempotent on replay).
+        if e and not e.completed_at and ends:
+            final_status = "failed" if any_failed else "success"
+            e.status = final_status
+            e.completed_at = max(ends)
+            if e.started_at.tzinfo is None: e.started_at = e.started_at.replace(tzinfo=timezone.utc)
+            e.duration_ms = max(0, int((e.completed_at - e.started_at).total_seconds() * 1000))
+            if final_status == "failed" and not e.error:
+                e.error = "OpenTelemetry span reported an error."
+            if final_status == "failed":
+                _trace_lifecycle_event(db, e, "failed", "Execution failed", e.error, "failed", e.completed_at,
+                                       client_event_id=f"trace-done:{client_trace_id}")
+            else:
+                _trace_lifecycle_event(db, e, "completed", "Execution completed", None, "success", e.completed_at,
+                                       client_event_id=f"trace-done:{client_trace_id}")
+            _sync_trace(db, e); _backfill_execution_usage(db, e)
+            if e.agent_id:
+                a = db.query(Agent).filter(Agent.id == e.agent_id).first()
+                if a: a.last_seen_at = datetime.now(timezone.utc)
+            executions_to_evaluate.append(e.id)
+    db.commit()
+    for eid in executions_to_evaluate:
+        ex = db.query(Execution).filter(Execution.id == eid).first()
+        if ex: _evaluate_execution_alerts(db, ex)
+    return {"traces_created": traces_created, "spans_created": spans_created,
+            "spans_duplicate": spans_duplicate, "trace_ids": trace_ids}
 
 # ---------- Phase 2: trace reads (dashboard auth) ----------
 def _trace_summary(db, t: Trace):
