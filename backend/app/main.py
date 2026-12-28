@@ -485,10 +485,12 @@ def get_current_user(request: Request, authorization: Optional[str] = Header(Non
     if not user and email:
         user = db.query(Profile).filter(Profile.email == email).first()
     if not user:
-        # Supabase user signing in for the first time: provision a profile row.
+        # Supabase user signing in for the first time: provision a profile row + personal org.
         if not sub: raise HTTPException(401, "Invalid session.")
         user = Profile(id=sub, email=email or f"{sub}@supabase.local")
-        db.add(user); db.commit(); db.refresh(user)
+        db.add(user); db.flush()
+        _personal_org(db, user)
+        db.commit(); db.refresh(user)
     return user
 
 def get_ingest_auth(request: Request, db: Session):

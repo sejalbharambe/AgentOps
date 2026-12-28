@@ -74,7 +74,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const r = await api<{ access_token: string }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
       setToken(r.access_token);
     }
-    await refresh();
+    const me = await refresh({ throwOnError: true });
+    if (!me) throw new Error("Signed in, but failed to load your AgentOps profile.");
   };
 
   const signup = async (email: string, password: string, name?: string) => {
@@ -86,7 +87,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const r = await api<{ access_token: string }>("/api/v1/auth/signup", { method: "POST", body: JSON.stringify({ email, password, display_name: name }) });
       setToken(r.access_token);
     }
-    await refresh();
+    const me = await refresh({ throwOnError: true });
+    if (!me) throw new Error("Account created, but failed to load your AgentOps profile.");
   };
 
   const loginWithOAuth = async (provider: "google" | "github") => {
