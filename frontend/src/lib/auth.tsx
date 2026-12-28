@@ -11,7 +11,7 @@ interface AuthCtx {
   loginWithOAuth: (provider: "google" | "github") => Promise<void>;
   resetPassword: (email: string) => Promise<void>;
   logout: () => Promise<void>;
-  refresh: () => Promise<void>;
+  refresh: (opts?: { throwOnError?: boolean }) => Promise<User | null>;
 }
 const Ctx = React.createContext<AuthCtx>({
   user: null,
@@ -21,7 +21,7 @@ const Ctx = React.createContext<AuthCtx>({
   loginWithOAuth: async () => {},
   resetPassword: async () => {},
   logout: async () => {},
-  refresh: async () => {},
+  refresh: async () => null,
 });
 export const useAuth = () => React.useContext(Ctx);
 
@@ -30,14 +30,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = React.useState(true);
   const router = useRouter();
 
-  const refresh = React.useCallback(async () => {
+  const refresh = React.useCallback(async (opts?: { throwOnError?: boolean }): Promise<User | null> => {
     try {
       if (supabaseConfigured) {
-        const me = await api<User>("/api/v1/me"); setUser(me); return;
+        const me = await api<User>("/api/v1/me");
+        setUser(me);
+        return me;
       }
-      if (!getToken()) { setUser(null); return; }
-      setUser(await api<User>("/api/v1/me"));
-    } catch { setUser(null); if (!supabaseConfigured) setToken(null); }
+      if (!getToken()) {
+        setUser(null);
+        return null;
+      }
+      const me = await api<User>("/api/v1/me");
+      setUser(me);
+      return me;
+    } catch (err) {
+      setUser(null);
+      if (!supabaseConfigured) setToken(null);
+      if (opts?.throwOnError) throw err;
+      return null;
+    }
   }, []);
 
   React.useEffect(() => {
