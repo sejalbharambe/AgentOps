@@ -1,15 +1,19 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, Text, Integer, Float, Boolean, DateTime, ForeignKey, UniqueConstraint
+from sqlalchemy import Column, String, Text, Integer, Float, Boolean, DateTime, ForeignKey, UniqueConstraint, Uuid
 from sqlalchemy.orm import relationship
 from .database import Base
+
+# Matches Supabase/PostgreSQL `uuid` columns on Postgres while storing as
+# strings on SQLite and always returning Python `str` values (`as_uuid=False`).
+ID = Uuid(as_uuid=False, native_uuid=True)
 
 def uid(): return str(uuid.uuid4())
 def now(): return datetime.now(timezone.utc)
 
 class Profile(Base):
     __tablename__ = "profiles"
-    id = Column(String, primary_key=True, default=uid)
+    id = Column(ID, primary_key=True, default=uid)
     email = Column(String, unique=True, nullable=False, index=True)
     display_name = Column(String, nullable=True)
     password_hash = Column(String, nullable=True)  # null for Supabase-managed users
@@ -17,11 +21,11 @@ class Profile(Base):
 
 class Project(Base):
     __tablename__ = "projects"
-    id = Column(String, primary_key=True, default=uid)
-    user_id = Column(String, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(ID, primary_key=True, default=uid)
+    user_id = Column(ID, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     # Phase 4: owning organization (personal org auto-created per user;
     # nullable only for legacy rows during migration backfill).
-    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
+    organization_id = Column(ID, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
     name = Column(String, nullable=False)
     description = Column(Text, nullable=True, default="")
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
@@ -182,7 +186,7 @@ class Alert(Base):
 # ---------- Phase 4: organizations, subscriptions, usage counters ----------
 class Organization(Base):
     __tablename__ = "organizations"
-    id = Column(String, primary_key=True, default=uid)
+    id = Column(ID, primary_key=True, default=uid)
     name = Column(String, nullable=False)
     is_personal = Column(Boolean, nullable=False, default=False, index=True)
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
@@ -191,29 +195,29 @@ class Organization(Base):
 class OrganizationMember(Base):
     __tablename__ = "organization_members"
     __table_args__ = (UniqueConstraint("organization_id", "profile_id", name="uq_org_member"),)
-    id = Column(String, primary_key=True, default=uid)
-    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
-    profile_id = Column(String, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(ID, primary_key=True, default=uid)
+    organization_id = Column(ID, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    profile_id = Column(ID, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     role = Column(String, nullable=False, default="member", index=True)  # owner|admin|member
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
 
 class OrganizationInvitation(Base):
     __tablename__ = "organization_invitations"
-    id = Column(String, primary_key=True, default=uid)
-    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(ID, primary_key=True, default=uid)
+    organization_id = Column(ID, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
     email = Column(String, nullable=False, index=True)
     role = Column(String, nullable=False, default="member")
     token_hash = Column(String, unique=True, nullable=False, index=True)
     status = Column(String, nullable=False, default="pending", index=True)  # pending|accepted|revoked|expired
-    invited_by = Column(String, ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
+    invited_by = Column(ID, ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
     expires_at = Column(DateTime(timezone=True), nullable=True)
     accepted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
-    id = Column(String, primary_key=True, default=uid)
-    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    id = Column(ID, primary_key=True, default=uid)
+    organization_id = Column(ID, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
     plan = Column(String, nullable=False, default="free", index=True)  # free|pro|team (config-driven entitlements)
     status = Column(String, nullable=False, default="active", index=True)  # active|trialing|past_due|canceled|incomplete
     stripe_customer_id = Column(String, nullable=True, index=True)
