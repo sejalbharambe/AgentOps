@@ -1,4 +1,4 @@
-import json, time, re, hashlib, logging, uuid
+import json, time, re, hashlib, logging, uuid, sys, traceback
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Any
 from fastapi import FastAPI, Depends, HTTPException, Request, Header, Query, Response
@@ -217,9 +217,18 @@ async def guard(request: Request, call_next):
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    # Log details server-side only; never leak internals to clients.
-    log.exception("unhandled error path=%s", request.url.path)
-    return JSONResponse({"detail": "Internal server error.", "request_id": getattr(request.state, "request_id", None)}, status_code=500)
+    # Log details server-side only; never leak internals to clients or log headers/bodies/tokens.
+    request_id = getattr(request.state, "request_id", None)
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    log.error(
+        "unhandled error request_id=%s path=%s exc_type=%s exc=%s",
+        request_id,
+        request.url.path,
+        type(exc).__name__,
+        exc,
+    )
+    print(f"--- TRACEBACK request_id={request_id} path={request.url.path} ---\n{tb}--- END TRACEBACK ---", file=sys.stderr, flush=True)
+    return JSONResponse({"detail": "Internal server error.", "request_id": request_id}, status_code=500)
 
 # ---------- helpers ----------
 def to_text(v: Any):
