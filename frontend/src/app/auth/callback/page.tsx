@@ -11,8 +11,11 @@ export default function AuthCallbackPage() {
   const router = useRouter();
   const { refresh } = useAuth();
   const [error, setError] = React.useState<string | null>(null);
+  const startedRef = React.useRef(false);
 
   React.useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
     let cancelled = false;
 
     async function completeAuth() {
@@ -28,26 +31,43 @@ export default function AuthCallbackPage() {
         return;
       }
 
+      // First check if Supabase's detectSessionInUrl already established a session
+      let { data: { session }, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) {
+        if (!cancelled) setError(sessionError.message);
+        return;
+      }
+
+      // If no session yet and a PKCE code is in the query string, exchange it once
       const code = params.get("code");
-      if (code) {
-        const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+      if (!session && code) {
+        const { data: exchanged, error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
         if (exchangeError) {
-          if (!cancelled) setError(exchangeError.message);
-          return;
-        }
-      } else {
-        const { data, error: sessionError } = await supabase.auth.getSession();
-        if (sessionError) {
-          if (!cancelled) setError(sessionError.message);
-          return;
-        }
-        if (!data.session) {
-          if (!cancelled) setError("No active authentication session was found. Please try signing in again.");
-          return;
+          // Re-check in case another listener completed the exchange concurrently
+          const retry = await supabase.auth.getSession();
+          if (retry.data.session) {
+            session = retry.data.session;
+          } else {
+            if (!cancelled) setError(exchangeError.message);
+            return;
+          }
+        } else {
+          session = exchanged.session;
         }
       }
 
-      await refresh();
+      if (!session) {
+        if (!cancelled) setError("No active authentication session was found. Please try signing in again.");
+        return;
+      }
+
+      // Verify backend profile/org hydration succeeds before entering /dashboard
+      const me = await refresh({ throwOnError: true });
+      if (!me) {
+        if (!cancelled) setError("Signed in with OAuth, but failed to load your AgentOps profile.");
+        return;
+      }
+
       if (!cancelled) {
         router.replace("/dashboard");
         router.refresh();
